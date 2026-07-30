@@ -9,7 +9,9 @@ use std::{
 use tokio::net::UdpSocket;
 use tracing::{debug, warn};
 
+#[cfg(feature = "ca")]
 use crate::{Client, Provider, ServerBuilder, ServerHandle};
+#[cfg(feature = "ca")]
 use tracing::info;
 
 pub(crate) fn new_reusable_udp_socket<T: ToSocketAddrs>(address: T) -> io::Result<UdpSocket> {
@@ -127,6 +129,7 @@ pub fn get_default_max_search_interval() -> f32 {
 ///
 /// Useful for testing
 #[doc(hidden)]
+#[cfg(feature = "ca")]
 pub async fn connected_client_server<T>(provider: T) -> (Client, ServerHandle)
 where
     T: Provider,
