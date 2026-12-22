@@ -1325,9 +1325,22 @@ mod tests {
 
     #[test]
     fn test_string_to_char_by_parsing() {
-        let test_string = DbrValue::String(vec!["some test".to_string()]);
-        let as_char = test_string.parse_into(DbrBasicType::Char).unwrap();
+        // Unlike convert_to, this reads each string as a number
+        let numbers = DbrValue::String(vec!["42".to_string(), "-1".to_string()]);
+        assert_eq!(
+            numbers.parse_into(DbrBasicType::Char).unwrap(),
+            DbrValue::Char(vec![42, -1])
+        );
+
+        for bad in ["some test", "128", ""] {
+            let not_a_char = DbrValue::String(vec![bad.to_string()]);
+            assert!(matches!(
+                not_a_char.parse_into(DbrBasicType::Char),
+                Err(DbrParseError::CannotParse(s)) if s == bad
+            ));
+        }
     }
+
     #[test]
     fn test_dbr_string_conversions() {
         assert_eq!(
