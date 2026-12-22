@@ -1,3 +1,7 @@
+ci:
+  # There is no cargo on pre-commit.ci. GitHub Actions does these instead.
+  skip: [fmt, clippy, cargo-check]
+
 repos:
   - repo: https://github.com/doublify/pre-commit-rust
     rev: v1.0
