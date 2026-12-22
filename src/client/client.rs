@@ -123,6 +123,7 @@ impl Circuit {
                 requests_rx,
                 cancel: inner_cancel,
                 next_cid: 0,
+                next_ioid: 4242,
                 channel_lookup: Default::default(),
                 channels: Default::default(),
                 pending_reads: Default::default(),
@@ -371,7 +372,6 @@ struct Channel {
     permissions: Access,
     /// Watchers waiting for this channel to be open
     pending_open: Vec<oneshot::Sender<Result<ChannelInfo, ClientError>>>,
-    next_ioid: u32,
     /// A list of all Ioid of open subscriptions
     subscribers: Vec<Ioid>,
 }
@@ -409,6 +409,9 @@ struct CircuitInternal {
     requests_rx: mpsc::Receiver<CircuitRequest>,
     cancel: CancellationToken,
     next_cid: ChannelId,
+    /// Replies are matched to requests by Ioid alone, so it must be unique over
+    /// the whole circuit, not only within a channel
+    next_ioid: Ioid,
     channels: HashMap<ChannelId, Channel>,
     channel_lookup: HashMap<String, ChannelId>,
     /// Watchers waiting for specific reads
@@ -490,7 +493,6 @@ impl CircuitInternal {
         let channel = Channel {
             cid,
             state: ChannelState::SentCreate, // Or, about to, anyway
-            next_ioid: 4242,
             ..Default::default()
         };
         let _span = debug_span!("create_channel", cid = cid).entered();
@@ -545,7 +547,7 @@ impl CircuitInternal {
                 };
                 let _span = debug_span!("handle_request", cid = cid).entered();
                 // Send the read request
-                let ioid = wrapping_inplace_add(&mut channel.next_ioid);
+                let ioid = wrapping_inplace_add(&mut self.next_ioid);
                 debug!(
                     "Sending read request {ioid} for channel {cid} ({})",
                     channel.name
@@ -575,7 +577,7 @@ impl CircuitInternal {
                     return Vec::new();
                 };
                 let _span = debug_span!("handle_request", cid = cid).entered();
-                let ioid = wrapping_inplace_add(&mut channel.next_ioid);
+                let ioid = wrapping_inplace_add(&mut self.next_ioid);
                 debug!(
                     "Sending write request {ioid} for channel {cid} ({})",
                     channel.name
@@ -625,7 +627,7 @@ impl CircuitInternal {
                     return Vec::new();
                 };
                 let _span = debug_span!("handle_request", cid = cid).entered();
-                let ioid = wrapping_inplace_add(&mut channel.next_ioid);
+                let ioid = wrapping_inplace_add(&mut self.next_ioid);
                 self.monitors.insert(
                     ioid,
                     Monitor {
@@ -1724,5 +1726,50 @@ mod tests {
         let mut mon2 = client.subscribe::<i16>("TEST");
         // assert_eq!(monitor.recv().await.unwrap(), 42i16);
         assert_eq!(mon2.recv().await.unwrap(), 42);
+    }
+
+    /// Several PVs over one connection must not be mixed up with each other
+    #[tokio::test]
+    async fn test_simultaneous_pvs() {
+        let mut provider = IntercomProvider::new();
+        let pvs: Vec<_> = (0..5)
+            .map(|i| provider.add_pv(&format!("PV{i}"), i).unwrap())
+            .collect();
+        let names: Vec<_> = (0..5).map(|i| format!("PV{i}")).collect();
+        let (client, _server) = connected_client_server(provider).await;
+        // Open every channel, so that what follows is sent all together
+        for name in &names {
+            client.get::<i32>(name).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..20 {
+                let (a, b, c, d, e) = tokio::join!(
+                    client.get::<i32>(&names[0]),
+                    client.get::<i32>(&names[1]),
+                    client.get::<i32>(&names[2]),
+                    client.get::<i32>(&names[3]),
+                    client.get::<i32>(&names[4]),
+                );
+                let values = [a, b, c, d, e].map(Result::unwrap);
+                assert_eq!(values, [0, 1, 2, 3, 4]);
+            }
+        })
+        .await
+        .expect("a read was never answered");
+
+        let mut watchers: Vec<_> = names.iter().map(|n| client.watch::<i32>(n)).collect();
+        for round in 1..5 {
+            for (i, pv) in pvs.iter().enumerate() {
+                pv.store(round * 100 + i as i32);
+            }
+            for (i, watcher) in watchers.iter_mut().enumerate() {
+                let want = round * 100 + i as i32;
+                let got = watcher.wait_for(|v| *v == want);
+                tokio::time::timeout(Duration::from_secs(5), got)
+                    .await
+                    .unwrap_or_else(|_| panic!("PV{i} never became {want}"))
+                    .unwrap();
+            }
+        }
     }
 }
