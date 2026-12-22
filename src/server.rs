@@ -932,6 +932,7 @@ impl<L: Provider> ServerBuilder<L> {
         self
     }
 
+    #[allow(clippy::result_unit_err)]
     pub async fn start(self) -> Result<ServerHandle, ()> {
         let shutdown = self.cancellation_token.clone();
         let server = Server {
