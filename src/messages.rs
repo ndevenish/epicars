@@ -10,7 +10,6 @@
 //! - Deprecated `CA_PROTO_READ` and `CA_PROTO_READ_SYNC`.
 //! - Obsolete `CA_PROTO_BUILD`, `CA_PROTO_READ_BUILD`, `CA_PROTO_SIGNAL`, and
 //!   `CA_PROTO_SNAPSHOT`.
-//! - `REPEATER_CONFIRM`, `REPEATER_REGISTER`, as we don't interact with repeaters yet.
 //! - `CA_PROTO_NOT_FOUND` over unclear rules as to when it is sent.
 //!
 use std::{
@@ -820,6 +819,59 @@ pub struct RsrvIsUp {
     pub beacon_id: u32,
     pub server_ip: Option<Ipv4Addr>,
     pub protocol_version: u16,
+}
+
+/// Message REPEATER_REGISTER.
+///
+/// Sent by a client to the CA repeater on the same host, to ask it to pass on
+/// the beacons that it receives. Sent over UDP.
+#[derive(Debug)]
+pub struct RepeaterRegister {
+    pub client_ip: Ipv4Addr,
+}
+
+impl TryFrom<RawMessage> for RepeaterRegister {
+    type Error = MessageError;
+    fn try_from(value: RawMessage) -> Result<Self, Self::Error> {
+        value.expect_id(24)?;
+        Ok(RepeaterRegister {
+            client_ip: value.field_4_parameter_2.into(),
+        })
+    }
+}
+
+impl CAMessage for RepeaterRegister {
+    fn write<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(&24_u16.to_be_bytes())?;
+        writer.write_all(&[0; 10])?;
+        writer.write_all(&self.client_ip.octets())
+    }
+}
+
+/// Message REPEATER_CONFIRM.
+///
+/// Reply from the CA repeater to a [`RepeaterRegister`]. Sent over UDP.
+#[derive(Debug)]
+pub struct RepeaterConfirm {
+    pub repeater_ip: Ipv4Addr,
+}
+
+impl TryFrom<RawMessage> for RepeaterConfirm {
+    type Error = MessageError;
+    fn try_from(value: RawMessage) -> Result<Self, Self::Error> {
+        value.expect_id(17)?;
+        Ok(RepeaterConfirm {
+            repeater_ip: value.field_4_parameter_2.into(),
+        })
+    }
+}
+
+impl CAMessage for RepeaterConfirm {
+    fn write<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(&17_u16.to_be_bytes())?;
+        writer.write_all(&[0; 10])?;
+        writer.write_all(&self.repeater_ip.octets())
+    }
 }
 
 /// Utility trait for objects that can be turned into raw byte streams
