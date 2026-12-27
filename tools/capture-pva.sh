@@ -45,7 +45,7 @@ echo "==> tcpdump needs root to open /dev/bpf"
 sudo -v
 
 echo "==> starting soft IOC (loopback only)"
-softIocPVA -S -d "$HERE/capture.db" > "$OUT/ioc.log" 2>&1 &
+softIocPVA -S -d "$HERE/test-ioc.db" > "$OUT/ioc.log" 2>&1 &
 IOC_PID=$!
 sleep 3
 kill -0 "$IOC_PID" 2>/dev/null || { echo "IOC failed to start, see $OUT/ioc.log" >&2; exit 1; }
