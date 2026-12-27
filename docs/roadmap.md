@@ -155,8 +155,13 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   - Text that is not UTF-8, or an array of enums, panicked and closed the circuit every time.
   - `CA_PROTO_ERROR` was ignored, and so were requests on a channel that the server closed.
     Both left the caller waiting.
-  - Still to do: use beacons to search again as soon as a server returns, instead of waiting
-    for the next retry, and add a time limit for each request.
+- [x] **1.11 Reconnect as soon as a server returns.** A beacon from a new server, or with an ID
+  out of sequence, repeats all unanswered searches and ends any delay before subscribing again.
+  This is at most once a second, and slightly spread out between clients. It needs a CA repeater
+  to be running on the same host. Without one, it can still take about 16 seconds.
+- [x] **1.12 Time limit for requests.** Reads, and opening a channel to write, fail with
+  `TimedOut` after the connection timeout. Waiting for a write to complete has no limit, as it can
+  legitimately take minutes, e.g. to move a motor.
 
 ## Step 2: merge the PVA work so far
 

@@ -13,7 +13,7 @@ use tokio::{
     io,
     net::UdpSocket,
     select,
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, trace, warn};
@@ -36,6 +36,10 @@ const MAX_PACKET_SIZE: usize = 1024;
 
 /// How often to check whether the network interfaces have changed
 const ADDRESS_REFRESH_PERIOD: Duration = Duration::from_secs(15);
+
+/// How far to go back in the sequence of delays between searches, when something changes.
+/// The next delay after that is about a second.
+const HURRIED_ATTEMPT: u32 = 5;
 
 type AddressSource = fn() -> Vec<SocketAddr>;
 
@@ -111,6 +115,7 @@ impl SearcherBuilder {
             stop_token: self.stop_token,
             broadcast_addresses,
             bind_address: self.bind_address,
+            hurry: Default::default(),
         };
         searcher
             .start_searching(request_recv, self.report_to)
@@ -184,6 +189,8 @@ pub struct Searcher {
     broadcast_addresses: Arc<Mutex<Vec<SocketAddr>>>,
     stop_token: CancellationToken,
     bind_address: SocketAddr,
+    /// Tells the search task to repeat everything now
+    hurry: Arc<Notify>,
 }
 
 impl Searcher {
@@ -210,6 +217,7 @@ impl Searcher {
             ..Default::default()
         };
 
+        let hurry = self.hurry.clone();
         tokio::spawn(async move {
             let mut buffer = vec![0u8; 0xFFFF];
             loop {
@@ -226,6 +234,10 @@ impl Searcher {
                         Err(e) => {
                             error!("Error waiting for search responses: {e}");
                         },
+                    },
+                    _ = hurry.notified() => {
+                        let messages = state.hurry();
+                        state.send(&send_socket, messages).await;
                     },
                     _ = state.next_attempt() => {
                         let messages = state.handle_retries_and_timeouts();
@@ -274,6 +286,11 @@ impl Searcher {
         });
     }
 
+    /// Repeat all unanswered searches now, because something suggests that they might work
+    pub(crate) fn search_again(&self) {
+        self.hurry.notify_one();
+    }
+
     pub fn stop(&self) {
         self.stop_token.cancel();
     }
@@ -302,12 +319,13 @@ impl std::error::Error for CouldNotFindError {}
 #[derive(Debug)]
 struct SearchAttempt {
     name: String,
-    // attempts: u8,
     /// When to give up on everyone waiting for a definite answer, if anyone is
     search_expires_at: Option<Instant>,
     /// Keep searching after that? Set if anyone wants this found however long it takes
     eternal: bool,
     active_searches: Vec<u32>,
+    /// How many times to have doubled the delay before the next search
+    attempts: u32,
     next_search_at: Instant,
     /// A list of explicit channels waiting for this result
     requesters: Vec<oneshot::Sender<Option<SocketAddr>>>,
@@ -316,8 +334,8 @@ struct SearchAttempt {
 impl SearchAttempt {
     /// Recalculate timings and return a new search message
     fn new_search(&mut self, search_id: u32) -> messages::Search {
-        let backoff =
-            Duration::from_millis(32 * 2u64.pow(min(self.active_searches.len(), 9) as u32));
+        let backoff = Duration::from_millis(32 * 2u64.pow(min(self.attempts, 9)));
+        self.attempts = self.attempts.saturating_add(1);
         self.active_searches.push(search_id);
         self.next_search_at = Instant::now() + backoff;
         messages::Search {
@@ -333,6 +351,7 @@ impl Default for SearchAttempt {
             name: String::new(),
             search_expires_at: None,
             eternal: false,
+            attempts: 0,
             active_searches: Vec::new(),
             next_search_at: Instant::now(),
             requesters: Vec::new(),
@@ -475,6 +494,16 @@ impl SearcherInternal {
         }
     }
 
+    /// Bring all searches forward to now, and return the messages for them
+    fn hurry(&mut self) -> Vec<Message> {
+        let now = Instant::now();
+        for search in self.per_pv_info.values_mut() {
+            search.attempts = min(search.attempts, HURRIED_ATTEMPT);
+            search.next_search_at = now;
+        }
+        self.handle_retries_and_timeouts()
+    }
+
     /// Give up on expired searches, and return messages for any due to be repeated
     fn handle_retries_and_timeouts(&mut self) -> Vec<Message> {
         let now = Instant::now();
@@ -510,7 +539,7 @@ impl SearcherInternal {
 
         self.per_pv_info
             .values_mut()
-            .filter(|s| s.next_search_at < now)
+            .filter(|s| s.next_search_at <= now)
             .map(|s| {
                 let search_id = wrapping_add(&mut self.search_id);
                 self.in_flight.insert(search_id, s.name.clone());

@@ -247,10 +247,13 @@ impl<L: Provider> Server<L> {
                 let message_bytes = writer.into_inner();
                 let broadcast_ips = get_broadcast_ips();
                 for i in broadcast_ips.iter() {
-                    broadcast
+                    // Keep going, as this could just be the network going away for a while
+                    if let Err(e) = broadcast
                         .send_to(message_bytes.as_slice(), (*i, beacon_port))
                         .await
-                        .unwrap();
+                    {
+                        warn!("Could not send beacon to {i}: {e}");
+                    }
                 }
                 trace!(
                     "Broadcasting beacon {} to {} interfaces: {:?}",

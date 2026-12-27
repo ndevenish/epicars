@@ -19,7 +19,7 @@ use tokio::{
         oneshot, watch,
     },
     task::{AbortHandle, JoinHandle, JoinSet},
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 use tokio_stream::StreamExt;
 use tokio_util::{codec::FramedRead, sync::CancellationToken};
@@ -242,7 +242,9 @@ impl Circuit {
         // Note: Because spawning, we cannot do this whilst holding &self. So do it by
         // communicating via completely cloneable channels.
         tokio::spawn(async move {
-            let channel = match Self::get_channel_from(&requests_tx, &name).await {
+            let deadline = request_deadline();
+            let channel = timeout_at(deadline, Self::get_channel_from(&requests_tx, &name));
+            let channel = match channel.await.unwrap_or(Err(ClientError::TimedOut)) {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = read_tx.send(Err(e));
@@ -262,9 +264,9 @@ impl Circuit {
                     basic_type: None,
                 })
                 .await;
-            let Ok(res) = rx.await else {
-                let _ = read_tx.send(Err(ClientError::ClientClosed));
-                return;
+            let res = match timeout_at(deadline, rx).await {
+                Ok(res) => res.unwrap_or(Err(ClientError::ClientClosed)),
+                Err(_) => Err(ClientError::TimedOut),
             };
             trace!("Circuit read got result: {res:?}");
             let _ = read_tx.send(res);
@@ -321,7 +323,11 @@ impl Circuit {
         // Note: Because spawning, we cannot do this whilst holding &self. So do it by
         // communicating via completely cloneable channels.
         tokio::spawn(async move {
-            let channel = match Self::get_channel_from(&requests_tx, &name).await {
+            let deadline = request_deadline();
+            let channel = timeout_at(deadline, Self::get_channel_from(&requests_tx, &name));
+            // There is no limit after this, because the reply only comes once the write has
+            // completed. That can take minutes, such as for moving a motor.
+            let channel = match channel.await.unwrap_or(Err(ClientError::TimedOut)) {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = write_tx.send(Err(e));
@@ -1028,9 +1034,8 @@ struct ClientInternal {
     /// Known and trusted resolutions to specific PV requests
     known_ioc: HashMap<String, SocketAddr>,
     /// Servers we have seen broadcasting.
-    /// This can be used to trigger e.g. re-searching on the appearance
-    /// of a new beacon server or the case of one restarting (at which
-    /// point the beacon ID resets).
+    /// Used to search again upon the appearance of a new server, or one
+    /// restarting (at which point the beacon ID resets).
     observed_beacons: BeaconMap,
     /// The searcher object
     searcher: Searcher,
@@ -1138,6 +1143,11 @@ impl ActiveSubscription {
     }
 }
 
+/// When to give up on a request that is made now, if the server has not answered it
+fn request_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs_f32(get_default_connection_timeout())
+}
+
 /// How long to wait for the reply to an Echo before saying that something is wrong
 const MAX_ECHO_REPLY_TIME: Duration = Duration::from_secs(5);
 
@@ -1212,7 +1222,10 @@ impl Requests<ReadRequest> {
     }
     fn fulfill(&mut self, ioid: Ioid, result: Result<Dbr, ClientError>) {
         if let Some(req) = self.dispatched.remove(&ioid) {
-            let dbr = result.map_err(|_| GetError::InternalClientError);
+            let dbr = result.map_err(|e| match e {
+                ClientError::TimedOut => GetError::TimedOut,
+                _ => GetError::InternalClientError,
+            });
             let _ = req.response.send(dbr);
         }
     }
@@ -1232,7 +1245,10 @@ impl Requests<WriteRequest> {
     }
     fn fulfill(&mut self, ioid: Ioid, result: Result<(), ClientError>) {
         if let Some(req) = self.dispatched.remove(&ioid) {
-            let dbr = result.map_err(|_| PutError::InternalClientError);
+            let dbr = result.map_err(|e| match e {
+                ClientError::TimedOut => PutError::TimedOut,
+                _ => PutError::InternalClientError,
+            });
             let _ = req.response.send(dbr);
         }
     }
@@ -1243,14 +1259,45 @@ type BeaconMap = Arc<Mutex<HashMap<SocketAddr, (u32, Instant)>>>;
 /// How often to register with the CA repeater, in case it has (re)started
 const REPEATER_REGISTER_PERIOD: Duration = Duration::from_secs(10);
 
-/// Record the beacons that the CA repeater on this host passes on to us.
+/// The least time between reacting to beacons, however many servers are (re)starting
+const BEACON_REACTION_PERIOD: Duration = Duration::from_secs(1);
+
+/// The same beacon can arrive several times, by different routes, within this long
+const DUPLICATE_BEACON_PERIOD: Duration = Duration::from_secs(1);
+
+/// Does a beacon suggest that a server, or the network between us, has just come back?
+///
+/// Otherwise the ID always goes up by one.
+fn is_beacon_anomaly(previous: Option<(u32, Instant)>, id: u32, now: Instant) -> bool {
+    match previous {
+        None => true,
+        Some((previous, at)) if previous == id => {
+            now.saturating_duration_since(at) > DUPLICATE_BEACON_PERIOD
+        }
+        Some((previous, _)) => previous.wrapping_add(1) != id,
+    }
+}
+
+/// Record the beacons that the CA repeater on this host passes on to us, and send
+/// [`ClientInternalRequest::ServersChanged`] if they show that a server could have appeared.
 ///
 /// We do not listen on the repeater's port ourselves, even if we could share
 /// it: only one of the sockets sharing a port gets each unicast packet, so we
 /// would take the registrations of other clients away from the repeater.
 ///
 /// Without a repeater we get no beacons, but start getting them if one appears.
-async fn receive_beacons(socket: UdpSocket, repeater_port: u16, beacons: BeaconMap) {
+async fn receive_beacons(
+    socket: UdpSocket,
+    repeater_port: u16,
+    beacons: BeaconMap,
+    client: mpsc::UnboundedSender<ClientInternalRequest>,
+) {
+    // Every client on the network sees the same beacon, so do not all react at once. The port
+    // number is as good as random for this.
+    let spread = socket.local_addr().map_or(0, |a| a.port() % 128);
+    let spread = Duration::from_millis(spread.into());
+    let mut last_reaction: Option<tokio::time::Instant> = None;
+    let mut react_at: Option<tokio::time::Instant> = None;
     let register = RepeaterRegister {
         client_ip: Ipv4Addr::LOCALHOST,
     }
@@ -1260,6 +1307,14 @@ async fn receive_beacons(socket: UdpSocket, repeater_port: u16, beacons: BeaconM
     let mut buf: Vec<u8> = vec![0; 0xFFFF];
     loop {
         let (size, addr) = select! {
+            _ = tokio::time::sleep_until(react_at.unwrap_or_else(tokio::time::Instant::now)),
+                if react_at.is_some() =>
+            {
+                react_at = None;
+                last_reaction = Some(tokio::time::Instant::now());
+                let _ = client.send(ClientInternalRequest::ServersChanged);
+                continue;
+            },
             _ = register_timer.tick() => {
                 let repeater = (Ipv4Addr::LOCALHOST, repeater_port);
                 if let Err(e) = socket.send_to(&register, repeater).await {
@@ -1286,10 +1341,20 @@ async fn receive_beacons(socket: UdpSocket, repeater_port: u16, beacons: BeaconM
             if let Ok((rest, beacon)) = RsrvIsUp::parse(input) {
                 trace!("Observed beacon: {beacon:?}");
                 let send_ip = beacon.server_ip.map(IpAddr::V4).unwrap_or(addr.ip());
-                beacons.lock().unwrap().insert(
-                    (send_ip, beacon.server_port).into(),
-                    (beacon.beacon_id, Instant::now()),
-                );
+                let server = SocketAddr::from((send_ip, beacon.server_port));
+                let now = Instant::now();
+                let previous = beacons
+                    .lock()
+                    .unwrap()
+                    .insert(server, (beacon.beacon_id, now));
+                if react_at.is_none() && is_beacon_anomaly(previous, beacon.beacon_id, now) {
+                    debug!("Server {server} may have just appeared");
+                    let soon = tokio::time::Instant::now() + spread;
+                    react_at = Some(match last_reaction {
+                        Some(last) => soon.max(last + BEACON_REACTION_PERIOD),
+                        None => soon,
+                    });
+                }
                 input = rest;
             } else if let Ok((rest, _)) = RepeaterConfirm::parse(input) {
                 if !registered {
@@ -1398,10 +1463,11 @@ impl ClientInternal {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let beacon_map = self.observed_beacons.clone();
         let stop = self.cancellation.clone();
+        let client = self.internal_requests.clone();
         self.subtasks.spawn(async move {
             select! {
                 _ = stop.cancelled() => (),
-                _ = receive_beacons(socket, repeater_port, beacon_map) => (),
+                _ = receive_beacons(socket, repeater_port, beacon_map, client) => (),
             }
         });
         Ok(())
@@ -1564,6 +1630,16 @@ impl ClientInternal {
             ClientInternalRequest::DeterminedPV(name, address) => {
                 self.handle_pv_result(&name, address)
             }
+            ClientInternalRequest::ServersChanged => {
+                self.searcher.search_again();
+                for name in self
+                    .subscriptions_where(|progress| progress == SubscriptionProgress::BackingOff)
+                {
+                    if !self.drop_unused_subscription(&name) {
+                        self.search_for_subscription(&name);
+                    }
+                }
+            }
             ClientInternalRequest::OpenedCircuit(circuit) => {
                 debug!("Circuit to {} opened", circuit.address);
                 self.send_outstanding_requests_for(&circuit);
@@ -1658,6 +1734,8 @@ impl ClientInternal {
     fn search_for_subscription(&mut self, name: &str) {
         if let Some(subscription) = self.active_subs.get_mut(name) {
             subscription.progress = SubscriptionProgress::Searching;
+            // Ignore the end of any delay that we did not wait for
+            subscription.attempt = subscription.attempt.wrapping_add(1);
             self.queue_ioc_search(name, true);
         }
     }
@@ -1772,6 +1850,8 @@ pub enum GetError {
     NoConvert,
     #[error("Could not find a source IOC for this PV name")]
     CouldNotFindIOC,
+    #[error("The server did not answer in time")]
+    TimedOut,
     #[error("Internal client error")]
     InternalClientError,
 }
@@ -1787,6 +1867,8 @@ pub enum PutError {
     Closed,
     #[error("Could not find a source IOC for this PV name")]
     CouldNotFindIOC,
+    #[error("The server did not answer in time")]
+    TimedOut,
     #[error("Internal client error")]
     InternalClientError,
 }
@@ -1838,6 +1920,8 @@ enum ClientInternalRequest {
     },
     /// Try again with a subscription, after waiting for a while
     RetrySubscription(String, u32),
+    /// A server may have appeared, so anything we are waiting to try again might now work
+    ServersChanged,
 }
 
 pub struct Client {
@@ -1869,6 +1953,8 @@ pub enum ClientError {
     ChannelCreateFailed,
     #[error("PV is read-only")]
     ChannelReadOnly,
+    #[error("The server did not answer in time")]
+    TimedOut,
     #[error("The server responded with an error: {0}")]
     ServerError(ErrorCondition),
     #[error["Write to PV failed, code: {0}"]]
@@ -1883,7 +1969,14 @@ impl Client {
         search_port: u16,
         broadcast_addresses: Option<Vec<SocketAddr>>,
     ) -> Result<Client, io::Error> {
-        let beacon_port = get_default_beacon_port();
+        Self::start(search_port, get_default_beacon_port(), broadcast_addresses).await
+    }
+
+    async fn start(
+        search_port: u16,
+        beacon_port: u16,
+        broadcast_addresses: Option<Vec<SocketAddr>>,
+    ) -> Result<Client, io::Error> {
         let cancel = CancellationToken::new();
         // A way to get the "Launched OK" message back
         let (result_tx, result_rx) = oneshot::channel();
@@ -1924,6 +2017,9 @@ impl Client {
     }
 
     /// Read a PV directly from name into a specific data type
+    ///
+    /// Fails with [`GetError::TimedOut`] if the server does not answer within the
+    /// connection timeout, which is `EPICS_CA_CONN_TMO` or 30 seconds.
     pub async fn get<T>(&self, name: &str) -> Result<T, GetError>
     where
         T: TryFrom<DbrValue>,
@@ -1955,6 +2051,12 @@ impl Client {
         result
     }
 
+    /// Write to a PV, and wait for the server to say that this has completed
+    ///
+    /// There is no limit to how long this waits, because it can legitimately
+    /// take a long time. For example, a motor might only complete once it has
+    /// finished moving. Use [`tokio::time::timeout`] if you want a limit.
+    /// Giving up waiting does not undo the write.
     pub async fn put(&self, name: &str, value: impl Into<DbrValue>) -> Result<(), PutError> {
         let (tx, rx) = oneshot::channel();
         self.internal_requests
@@ -2045,15 +2147,24 @@ impl Drop for Client {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::Ipv4Addr, time::Duration};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::{Duration, Instant},
+    };
 
-    use super::{BeaconMap, Circuit, ClientInternalRequest, receive_beacons};
+    use super::{BeaconMap, Circuit, ClientInternalRequest, is_beacon_anomaly, receive_beacons};
     use crate::dbr::DbrCategory;
-    use crate::messages::{AsBytes, CAMessage, RepeaterConfirm, RepeaterRegister, RsrvIsUp};
+    use crate::messages::{
+        self, AsBytes, CAMessage, RepeaterConfirm, RepeaterRegister, RsrvIsUp, parse_search_packet,
+    };
     use crate::providers::IntercomProvider;
     use crate::utils::connected_client_server;
     use crate::{Client, ServerBuilder};
-    use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
+    use tokio::{
+        net::{TcpListener, UdpSocket},
+        sync::mpsc,
+        time::timeout,
+    };
     use tracing::info;
     use tracing::level_filters::LevelFilter;
     use tracing_subscriber::fmt::TestWriter;
@@ -2075,7 +2186,8 @@ mod tests {
         let port = repeater.local_addr().unwrap().port();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let beacons = BeaconMap::default();
-        let task = tokio::spawn(receive_beacons(socket, port, beacons.clone()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(receive_beacons(socket, port, beacons.clone(), tx));
 
         let mut buf = [0; 100];
         let (size, client) = repeater.recv_from(&mut buf).await.unwrap();
@@ -2106,7 +2218,95 @@ mod tests {
         })
         .await
         .expect("beacon was not recorded");
+        // We had not seen this server before
+        let message = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+        assert!(matches!(
+            message,
+            Some(ClientInternalRequest::ServersChanged)
+        ));
         task.abort();
+    }
+
+    #[test]
+    fn test_is_beacon_anomaly() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(15);
+        assert!(is_beacon_anomaly(None, 7, now));
+        // Normal, including wrapping around
+        assert!(!is_beacon_anomaly(Some((7, now)), 8, later));
+        assert!(!is_beacon_anomaly(Some((u32::MAX, now)), 0, later));
+        // The same one again, or a server that only got to send one before restarting
+        assert!(!is_beacon_anomaly(Some((0, now)), 0, now));
+        assert!(is_beacon_anomaly(Some((0, now)), 0, later));
+        // Restarted, or missed some
+        assert!(is_beacon_anomaly(Some((7, now)), 0, later));
+        assert!(is_beacon_anomaly(Some((7, now)), 20, later));
+    }
+
+    /// Get a client, the repeater that it uses, and the searches that it sends
+    async fn client_with_repeater() -> (Client, UdpSocket, SocketAddr, UdpSocket) {
+        let repeater = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let search = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::start(
+            0,
+            repeater.local_addr().unwrap().port(),
+            Some(vec![search.local_addr().unwrap()]),
+        )
+        .await
+        .unwrap();
+        let (_, address) = repeater.recv_from(&mut [0; 100]).await.unwrap();
+        (client, repeater, address, search)
+    }
+
+    fn beacon() -> Vec<u8> {
+        RsrvIsUp {
+            server_port: 5064,
+            ..Default::default()
+        }
+        .as_bytes()
+    }
+
+    #[tokio::test]
+    async fn test_beacon_repeats_search() {
+        let (client, repeater, address, search) = client_with_repeater().await;
+        let _watcher = client.watch::<i32>("TEST");
+        // Get to where it waits for two seconds
+        let mut buf = [0; 100];
+        for _ in 0..7 {
+            search.recv_from(&mut buf).await.unwrap();
+        }
+        repeater.send_to(&beacon(), address).await.unwrap();
+        timeout(Duration::from_secs(1), search.recv_from(&mut buf))
+            .await
+            .expect("did not search again")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_beacon_ends_backoff() {
+        let (client, repeater, address, search) = client_with_repeater().await;
+        // Find a port that nothing is listening on
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let _watcher = client.watch::<i32>("TEST");
+        // Fail to connect until it waits for four seconds
+        let mut buf = [0; 100];
+        for _ in 0..3 {
+            let (size, from) = search.recv_from(&mut buf).await.unwrap();
+            for request in parse_search_packet(&buf[..size]).unwrap() {
+                let mut reply = messages::Version::default().as_bytes();
+                reply.extend(request.respond(None, port, true).as_bytes());
+                search.send_to(&reply, from).await.unwrap();
+            }
+        }
+        // Not until the last of those has failed
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        repeater.send_to(&beacon(), address).await.unwrap();
+        timeout(Duration::from_secs(1), search.recv_from(&mut buf))
+            .await
+            .expect("did not try again")
+            .unwrap();
     }
 
     /// The client must hear about a circuit closing even if its task never gets to finish

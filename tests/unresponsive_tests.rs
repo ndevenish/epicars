@@ -6,8 +6,12 @@ use std::{sync::Arc, time::Duration};
 
 use epicars::{
     Client, ServerBuilder,
-    client::ConnectionState::{self, *},
-    messages::{self, AsBytes, parse_search_packet},
+    client::{
+        ConnectionState::{self, *},
+        GetError,
+    },
+    dbr::DbrBasicType,
+    messages::{self, AsBytes, Message, parse_search_packet},
     providers::IntercomProvider,
 };
 use tokio::{
@@ -101,6 +105,54 @@ async fn states(outage: Option<(Duration, Duration)>) -> Vec<(ConnectionState, D
     states
 }
 
+/// Answer to say that we are here, but never answer requests. Returns how long it took a
+/// read to fail, for a server that does or does not open the channel for it.
+async fn time_to_fail(open_channel: bool) -> Duration {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let search = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let search_address = search.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0; 0xFFFF];
+        let (size, from) = search.recv_from(&mut buf).await.unwrap();
+        for request in parse_search_packet(&buf[..size]).unwrap() {
+            let mut reply = messages::Version::default().as_bytes();
+            reply.extend(request.respond(None, port, true).as_bytes());
+            search.send_to(&reply, from).await.unwrap();
+        }
+    });
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        while let Ok(message) = Message::read_server_message(&mut stream).await {
+            let reply = match message {
+                Message::Version(v) => v.as_bytes(),
+                Message::Echo => Message::Echo.as_bytes(),
+                Message::CreateChannel(m) if open_channel => messages::CreateChannelResponse {
+                    data_count: 1,
+                    data_type: DbrBasicType::Long,
+                    client_id: m.client_id,
+                    server_id: 5,
+                }
+                .as_bytes(),
+                _ => continue,
+            };
+            stream.write_all(&reply).await.unwrap();
+        }
+    });
+    let client = Client::new_with(search_address.port(), Some(vec![search_address]))
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let result = if open_channel {
+        client.get::<i32>("TEST").await.map_err(|e| e.to_string())
+    } else {
+        let put = client.put("TEST", 1i32).await;
+        put.map(|_| 0).map_err(|e| e.to_string())
+    };
+    assert_eq!(result, Err(GetError::TimedOut.to_string()));
+    start.elapsed()
+}
+
 #[test]
 fn notices_unresponsive_servers() {
     // Safety: There is only one test in this file, and it has not started any threads yet
@@ -113,12 +165,21 @@ fn notices_unresponsive_servers() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let cut = CONNECTION_TIMEOUT / 8;
-        let (idle, recovered, lost) = tokio::join!(
+        let (idle, recovered, lost, read, open) = tokio::join!(
             tokio::spawn(states(None)),
             // Back whilst unresponsive, so between 3/4 and all of the timeout
             tokio::spawn(states(Some((cut, CONNECTION_TIMEOUT * 7 / 8)))),
             tokio::spawn(states(Some((cut, CONNECTION_TIMEOUT * 10)))),
+            tokio::spawn(timeout(CONNECTION_TIMEOUT * 2, time_to_fail(true))),
+            tokio::spawn(timeout(CONNECTION_TIMEOUT * 2, time_to_fail(false))),
         );
+        for taken in [read, open] {
+            let taken = taken.unwrap().expect("request never finished");
+            assert!(
+                taken.abs_diff(CONNECTION_TIMEOUT) < Duration::from_millis(500),
+                "request failed after {taken:?}"
+            );
+        }
         let names = |s: &[(ConnectionState, Duration)]| s.iter().map(|s| s.0).collect::<Vec<_>>();
 
         let idle = idle.unwrap();
