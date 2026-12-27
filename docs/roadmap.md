@@ -13,13 +13,46 @@ The `claude_pva` branch has a detailed plan, `docs/pvaccess-implementation-plan.
 "the PVA plan" here. It remains the reference for wire formats. **Where the two disagree,
 this document wins**; the differences are listed in [Changes to the PVA plan](#changes-to-the-pva-plan).
 
-Line numbers are for `main` at `0a1df1d`.
+Line numbers are for `main` at `0a1df1d`, before step 1, so search for the names instead.
+
+## Where things stand
+
+Steps 0 and 1 are done. **Step 2 is next**, and nothing in it has been started.
+
+Not yet checked, for want of a suitable machine:
+
+- **Linux.** Step 1 was only tested on macOS. CI runs on pushes to `main` and on pull requests.
+- **Beacons over a real network, and launching the real `caRepeater`.** On a host with
+  epics-base and no repeater running, run the `camonitor` example with `-v`, then restart an IOC.
+  Expect `Launched caRepeater`, then `may have just appeared` when the IOC returns.
+- **Any IOC.** Step 1 was only tested against our own server and scripted fakes.
+
+The client example in `src/lib.rs` is also a doctest, which searches the real network. It fails
+with `CouldNotFindIOC` where a firewall blocks incoming broadcasts, as on the development Mac.
+It did so before step 1 too.
+
+Known gaps in the client:
+
+- If a server never answers a request to open a channel, but is otherwise responding, then a
+  subscription to it stays `Connecting`.
+- A dropped `Watcher` or `Subscription` for a PV that is never found carries on being searched for.
+- Waiting for a write to complete has no time limit. This is deliberate, see 1.12.
+
+For the release notes, as there is no changelog:
+
+- `Client::new()` can take port 5065, or launch `caRepeater`. `ClientBuilder` can prevent this.
+- Several `watch` or `subscribe` calls for a PV share one subscription on the server, and later
+  ones start with the current value.
+- `get` can fail with `GetError::TimedOut`, and `put` with `PutError::TimedOut`. These types are
+  now exported, and an exhaustive `match` on them would need the new case.
+- Messages over 64 KB now work, in both the client and the server.
 
 ## Working rules
 
 - One branch per step, from `main`. One commit per numbered item, with its tests.
 - Write the failing test first for every bug in step 1.
-- Tests bind ephemeral ports and turn beacons off (see `connected_client_server`).
+- Tests bind ephemeral ports and turn beacons off (see `connected_client_server`). Clients in
+  tests use `RepeaterMode::RegisterOnly`, or another repeater port, to leave the real one alone.
 - An item is done when its "Done when" holds **and** these pass:
 
 ```bash
@@ -204,7 +237,8 @@ Use a different port in tests, so that they do not disturb a real repeater.
 
 ## Step 2: merge the PVA work so far
 
-- [ ] **2.1 Review and merge `claude_pva`.** It is based on current `main` and holds PVA plan
+- [ ] **2.1 Review and merge `claude_pva`.** Use the local branch: it has been rebased since it
+  was last pushed, so differs from `origin/claude_pva`. It is based on `0a1df1d` and holds PVA plan
   items 0.1 to 1.7, with 129 library tests passing under `--features pva`. Rebase it over
   step 1; expect conflicts in `intercom.rs` and `server.rs`, not in `src/pva/`.
 - [ ] **2.2 Correct its documents.** The PVA plan says nothing is implemented. Mark what is
