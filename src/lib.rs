@@ -32,7 +32,7 @@
 //!
 //! Here is an example of reading a single PV once, and subscribing to a different one:
 //!
-//! ```
+//! ```no_run
 //! use epicars::{Client, dbr::{DbrCategory}};
 //! # use epicars::{ServerBuilder, providers::IntercomProvider};
 //! #

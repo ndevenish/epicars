@@ -26,10 +26,6 @@ Not yet checked, for want of a suitable machine:
   Expect `Launched caRepeater`, then `may have just appeared` when the IOC returns.
 - **Any IOC.** Step 1 was only tested against our own server and scripted fakes.
 
-The client example in `src/lib.rs` is also a doctest, which searches the real network. It fails
-with `CouldNotFindIOC` where a firewall blocks incoming broadcasts, as on the development Mac.
-It did so before step 1 too, and passes in CI, on Linux.
-
 Known gaps in the client:
 
 - If a server never answers a request to open a channel, but is otherwise responding, then a
