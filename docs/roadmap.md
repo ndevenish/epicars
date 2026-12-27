@@ -1,6 +1,6 @@
 # Roadmap: connection state, embedded support, pvAccess
 
-**Status:** not started. Tick items here as they land, in the same commit.
+**Status:** in progress. Tick items here as they land, in the same commit.
 
 Goals:
 
@@ -51,7 +51,7 @@ cargo check -p epicars-core --target thumbv8m.main-none-eabihf
 
 ## Step 0: housekeeping
 
-- [ ] **0.1 Ignore `tools/captures/` on `main`.** It is only ignored on `claude_pva`, and
+- [x] **0.1 Ignore `tools/captures/` on `main`.** It is only ignored on `claude_pva`, and
   that branch's notes say the captures contain a username and hostname.
   *Done when* `git check-ignore tools/captures` succeeds on `main`.
 
