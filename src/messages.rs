@@ -1543,7 +1543,7 @@ impl TryFrom<RawMessage> for EventAddResponse {
                 .map_err(|_| MessageError::ErrorResponse(ErrorCondition::BadType))?,
             data_count: value.field_2_data_count,
             subscription_id: value.field_4_parameter_2,
-            status_code: ErrorCondition::try_from(value.field_3_parameter_1).unwrap(),
+            status_code: value.field_3_parameter_1.try_into()?,
             data: value.payload,
         })
     }
@@ -1937,7 +1937,7 @@ enum ErrorSeverity {
 }
 
 /// Possible error codes for [`ECAError`] messages.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ErrorCondition {
     Normal = 0,
     AllocMem = 6,
@@ -2462,8 +2462,18 @@ mod tests {
             ..Default::default()
         };
         let mut buffer = BytesMut::new();
+        // An update to a subscription, with a status code that does not exist
+        let status = RawMessage {
+            command: 1,
+            field_1_data_type: 5,
+            field_2_data_count: 1,
+            field_3_parameter_1: 0xFFFF,
+            payload: vec![0; 8],
+            ..Default::default()
+        };
         buffer.extend(unknown.as_bytes());
         buffer.extend(invalid.as_bytes());
+        buffer.extend(status.as_bytes());
         buffer.extend(Message::Echo.as_bytes());
         let message = ClientMessage::default().decode(&mut buffer).unwrap();
         assert!(matches!(message, Some(ClientMessage::Echo)));

@@ -72,7 +72,7 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   *Also fixed here:* messages over 64 KB were framed wrongly in both directions. Skipping bad
   messages would have turned that from a reconnect into silence.
 
-- [ ] **1.3 Survive a refused channel.** 1.1 exposes two panics:
+- [x] **1.3 Survive a refused channel.** 1.1 exposes two panics:
   - `CreateChannelFailure` (`client.rs:713`) removes the channel but leaves its
     `channel_lookup` entry, so the next request for that PV unwraps `None`.
   - `subscribe_spawn` has an `.expect` for this case (`client.rs:331`).
@@ -83,7 +83,7 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   the same circuit throughout, sees no reconnects, and ends up with a working watcher.
   (Before the fix: about 580 connections in 0.5 s.)
 
-- [ ] **1.4 Recover from a failed connect, with backoff.** `CircuitOpenFailed`
+- [x] **1.4 Recover from a failed connect, with backoff.** `CircuitOpenFailed`
   (`client.rs:1330`) leaves the `Pending` entry in `circuits` and the address in `known_ioc`,
   and moves subscriptions to `searching_for_pv` without starting a search. Clear both, and
   search again after a per-PV delay that doubles from 1 s to 30 s and resets on success.
@@ -97,7 +97,7 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   break the loop; make it do so.
   *Done when* a test that kills the circuit task sees `CircuitClosed`.
 
-- [ ] **1.6 One server subscription per PV.** Every `watch`/`subscribe` call sends another
+- [x] **1.6 One server subscription per PV.** Every `watch`/`subscribe` call sends another
   `EventAdd` into the same shared channel, so two calls deliver each update twice. Send only
   the first. Four things to get right:
   - A late `Subscription` must still get the current value first, as it does now. Subscribe
@@ -113,7 +113,7 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   *Done when* two calls cause one `ServerEvent::Subscribe` and one copy of each update, and
   `test_monitor_drop_reconnect` passes unchanged.
 
-- [ ] **1.7 Add `ConnectionState`.**
+- [x] **1.7 Add `ConnectionState`.**
 
   ```rust
   #[non_exhaustive]

@@ -3,7 +3,10 @@ use std::marker::PhantomData;
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 
-use crate::dbr::{Dbr, DbrValue};
+use crate::{
+    client::{ConnectionState, ConnectionWatcher},
+    dbr::{Dbr, DbrValue},
+};
 
 /// Custom error type for `MyReceiver::recv`
 #[derive(Debug, Error)]
@@ -47,13 +50,17 @@ impl From<broadcast::error::TryRecvError> for SubscriberTryRecvError {
         }
     }
 }
-/// A wrapper around `tokio::sync::broadcast::Receiver` that delegates all methods
-/// to the internal instance.
+/// A wrapper around `tokio::sync::broadcast::Receiver` that converts each value.
+///
+/// If the PV already had a live value when this was created, then that is received first.
 pub struct Subscription<T>
 where
     T: for<'a> TryFrom<&'a DbrValue>,
 {
+    /// The value when subscribing, until it has been received
+    initial: Option<Dbr>,
     inner: broadcast::Receiver<Dbr>,
+    connection: ConnectionWatcher,
     _phantom: PhantomData<T>,
 }
 
@@ -62,15 +69,38 @@ where
     T: for<'a> TryFrom<&'a DbrValue>,
 {
     pub fn new(inner: broadcast::Receiver<Dbr>) -> Self {
+        Self::with_connection(None, inner, ConnectionWatcher::always_connected())
+    }
+
+    pub(crate) fn with_connection(
+        initial: Option<Dbr>,
+        inner: broadcast::Receiver<Dbr>,
+        connection: ConnectionWatcher,
+    ) -> Self {
         Self {
+            initial,
             inner,
+            connection,
             _phantom: PhantomData,
         }
     }
 
+    /// Follow whether the server is still sending us updates
+    pub fn connection(&self) -> ConnectionWatcher {
+        self.connection.clone()
+    }
+
+    /// Is the server sending us updates right now?
+    pub fn is_connected(&self) -> bool {
+        self.connection.current() == ConnectionState::Connected
+    }
+
     /// Blocking receive for synchronous contexts (maps error).
     pub fn blocking_recv(&mut self) -> Result<T, SubscriberRecvError> {
-        let dbr = self.inner.blocking_recv()?;
+        let dbr = match self.initial.take() {
+            Some(dbr) => dbr,
+            None => self.inner.blocking_recv()?,
+        };
         match dbr.value().try_into().ok() {
             Some(v) => Ok(v),
             None => Err(SubscriberRecvError::NoConvert(Box::new(dbr))),
@@ -79,7 +109,10 @@ where
 
     /// Receive the next value from the channel.
     pub async fn recv(&mut self) -> Result<T, SubscriberRecvError> {
-        let dbr = self.inner.recv().await?;
+        let dbr = match self.initial.take() {
+            Some(dbr) => dbr,
+            None => self.inner.recv().await?,
+        };
         match dbr.value().try_into().ok() {
             Some(v) => Ok(v),
             None => Err(SubscriberRecvError::NoConvert(Box::new(dbr))),
@@ -88,7 +121,10 @@ where
 
     /// Try to receive a value without waiting.
     pub fn try_recv(&mut self) -> Result<T, SubscriberTryRecvError> {
-        let dbr = self.inner.try_recv()?;
+        let dbr = match self.initial.take() {
+            Some(dbr) => dbr,
+            None => self.inner.try_recv()?,
+        };
         match dbr.value().try_into().ok() {
             Some(v) => Ok(v),
             None => Err(SubscriberTryRecvError::NoConvert(Box::new(dbr))),
@@ -102,17 +138,19 @@ where
 
     /// Returns `true` if the channel is empty.
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.initial.is_none() && self.inner.is_empty()
     }
     /// Returns the number of messages currently in the channel.
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.initial.iter().len() + self.inner.len()
     }
 
-    /// Clones the receiver.
+    /// Create another receiver, for values arriving from now on
     pub fn resubscribe(&self) -> Self {
         Self {
+            initial: None,
             inner: self.inner.resubscribe(),
+            connection: self.connection.clone(),
             _phantom: PhantomData,
         }
     }
@@ -133,11 +171,16 @@ where
     }
 }
 
+/// Holds the latest value of a PV.
+///
+/// Losing the connection does not count as a change, and the last value can still be read.
+/// Use [`Watcher::is_connected`] or [`Watcher::connection`] to find out whether it is live.
 pub struct Watcher<T>
 where
     T: Clone + for<'a> TryFrom<&'a DbrValue>,
 {
     watcher: watch::Receiver<Option<Dbr>>,
+    connection: ConnectionWatcher,
     _phantom: PhantomData<T>,
 }
 
@@ -154,11 +197,32 @@ where
     T: Clone + for<'a> TryFrom<&'a DbrValue>,
 {
     pub fn new(inner: watch::Receiver<Option<Dbr>>) -> Self {
+        Self::with_connection(inner, ConnectionWatcher::always_connected())
+    }
+
+    pub(crate) fn with_connection(
+        inner: watch::Receiver<Option<Dbr>>,
+        connection: ConnectionWatcher,
+    ) -> Self {
         Self {
             watcher: inner,
+            connection,
             _phantom: PhantomData,
         }
     }
+
+    /// Follow whether the value is live.
+    ///
+    /// For a watcher that did not come from a [`Client`](crate::Client), it always is.
+    pub fn connection(&self) -> ConnectionWatcher {
+        self.connection.clone()
+    }
+
+    /// Is the value live right now?
+    pub fn is_connected(&self) -> bool {
+        self.connection.current() == ConnectionState::Connected
+    }
+
     /// Fetch the most recently sent value, without marking it as seen.
     ///
     /// Note: This does not strictly borrow, unlike the [`watch::Receiver`]
@@ -307,6 +371,7 @@ where
     fn clone(&self) -> Self {
         Self {
             watcher: self.watcher.clone(),
+            connection: self.connection.clone(),
             _phantom: self._phantom,
         }
     }

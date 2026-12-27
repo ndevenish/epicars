@@ -29,12 +29,12 @@ use crate::{
     client::{
         Searcher, SearcherBuilder, Subscription, Watcher,
         searcher::CouldNotFindError,
-        subscription::{SenderPair, SubscriptionKeeper},
+        subscription::{PvSenders, SubscriptionKeeper},
     },
     dbr::{Dbr, DbrBasicType, DbrCategory, DbrType, DbrValue},
     messages::{
-        self, Access, AsBytes, CAMessage, ClientMessage, Message, MonitorMask, RepeaterConfirm,
-        RepeaterRegister, RsrvIsUp,
+        self, Access, AsBytes, CAMessage, ClientMessage, ErrorCondition, Message, MonitorMask,
+        RepeaterConfirm, RepeaterRegister, RsrvIsUp,
     },
     utils::{
         get_default_beacon_port, get_default_connection_timeout, get_default_server_port,
@@ -70,7 +70,9 @@ enum CircuitRequest {
         length: usize,
         dbr_type: DbrType,
         mask: MonitorMask,
-        senders: SenderPair<Dbr>,
+        name: String,
+        attempt: u32,
+        senders: PvSenders,
     },
     Unsubscribe(u32),
 }
@@ -81,6 +83,8 @@ struct Circuit {
     cancel: CancellationToken,
     requests_tx: mpsc::Sender<CircuitRequest>,
     task: AbortHandle,
+    /// For telling the client about the outcome of subscription requests
+    client_messages: UnboundedSender<ClientInternalRequest>,
 }
 
 /// Tells the client that a circuit has closed, when dropped.
@@ -145,6 +149,7 @@ impl Circuit {
         // Make the internal object
         let inner_cancel = cancel.clone();
         let inner_address = *address;
+        let inner_messages = client_messages.clone();
         let task = tokio::spawn(async move {
             CircuitInternal {
                 address: inner_address,
@@ -159,7 +164,7 @@ impl Circuit {
                 last_echo_sent_at: Instant::now(),
                 last_received_message_at: Instant::now(),
                 monitors: Default::default(),
-                client_messages,
+                client_messages: inner_messages,
             }
             .circuit_lifecycle(tcp)
             .await;
@@ -173,6 +178,7 @@ impl Circuit {
             cancel,
             requests_tx,
             task,
+            client_messages,
         })
     }
 
@@ -349,13 +355,30 @@ impl Circuit {
             .send(CircuitRequest::Unsubscribe(subscription_id))
             .await;
     }
-    fn subscribe_spawn(&self, request: SubscriptionRequest, senders: SenderPair<Dbr>) {
-        let name = request.name.to_string();
+    /// Do a circuit subscription, by spawning a task
+    ///
+    /// The client gets a [`ClientInternalRequest::SubscriptionEnded`] if this fails, or when
+    /// the subscription ends, unless it is because the whole circuit has closed.
+    fn subscribe_spawn(&self, request: SubscriptionRequest, attempt: u32, senders: PvSenders) {
         let requests_tx = self.requests_tx.clone();
+        let client_messages = self.client_messages.clone();
         tokio::spawn(async move {
-            let channel = Self::get_channel_from(&requests_tx, &name)
-                .await
-                .expect("Don't currently handle circuits refusing knowledge of subscribing PV");
+            let channel = match Self::get_channel_from(&requests_tx, &request.name).await {
+                Ok(channel) => channel,
+                Err(ClientError::ClientClosed) => return,
+                Err(e) => {
+                    debug!(
+                        "Could not open channel to subscribe to {}: {e}",
+                        request.name
+                    );
+                    let _ = client_messages.send(ClientInternalRequest::SubscriptionEnded {
+                        name: request.name,
+                        attempt,
+                        reason: SubscriptionEnd::Refused,
+                    });
+                    return;
+                }
+            };
             trace!("Circuit subscription got channel: {channel:?}");
             let _ = requests_tx
                 .send(CircuitRequest::Subscribe {
@@ -366,6 +389,8 @@ impl Circuit {
                         category: request.kind,
                     },
                     mask: request.monitor,
+                    name: request.name,
+                    attempt,
                     senders,
                 })
                 .await;
@@ -426,7 +451,10 @@ struct Monitor {
     last_update: Instant,
     length: u32,
     dbr_type: DbrType,
-    senders: SenderPair<Dbr>,
+    /// The PV name, and which of the client's attempts to subscribe to it this is
+    name: String,
+    attempt: u32,
+    senders: PvSenders,
 }
 // Inner circuit state, used to hold async management data
 struct CircuitInternal {
@@ -523,6 +551,7 @@ impl CircuitInternal {
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1);
         let channel = Channel {
+            name: name.clone(),
             cid,
             state: ChannelState::SentCreate, // Or, about to, anyway
             ..Default::default()
@@ -652,10 +681,13 @@ impl CircuitInternal {
                 dbr_type,
                 senders,
                 mask,
+                name,
+                attempt,
             } => {
-                // Since the caller should have verified that the channel was open,
-                // it is an error to get here and not have one.
+                // The caller has checked that the channel was open, but the server could
+                // have closed it since.
                 let Some(channel) = self.channels.get_mut(&cid) else {
+                    self.report_subscription_end(name, attempt, SubscriptionEnd::Refused);
                     return Vec::new();
                 };
                 let _span = debug_span!("handle_request", cid = cid).entered();
@@ -666,6 +698,8 @@ impl CircuitInternal {
                         last_update: Instant::now(),
                         length: length as u32,
                         dbr_type,
+                        name,
+                        attempt,
                         senders,
                         channel_id: cid,
                     },
@@ -692,7 +726,7 @@ impl CircuitInternal {
         // Remove entries for this subscription. If it isn't present
         // in all of the tracking tables, then assume we're in the middle
         // of shutdown and don't send an explicit EventCancel.
-        if let Some(monitor) = self.monitors.remove(&ioid)
+        if let Some(monitor) = self.discard_subscription(ioid)
             && let Some(channel) = self.channels.get(&monitor.channel_id)
         {
             Some(
@@ -740,15 +774,30 @@ impl CircuitInternal {
                 Vec::new()
             }
             ClientMessage::CreateChannelFailure(msg) => {
-                let Some(mut channel) = self.channels.remove(&msg.client_id) else {
+                let Some(channel) = self.remove_channel(msg.client_id) else {
                     warn!(
                         "Got channel failure message for a nonexistent channel {}",
                         msg.client_id
                     );
                     return Vec::new();
                 };
-                for sender in channel.pending_open.drain(..) {
+                debug!("Server refused channel to {}", channel.name);
+                for sender in channel.pending_open {
                     let _ = sender.send(Err(ClientError::ChannelCreateFailed));
+                }
+                Vec::new()
+            }
+            ClientMessage::ServerDisconnect(msg) => {
+                let Some(channel) = self.remove_channel(msg.client_id) else {
+                    debug!("Server disconnected unknown channel {}", msg.client_id);
+                    return Vec::new();
+                };
+                debug!("Server disconnected channel to {}", channel.name);
+                for sender in channel.pending_open {
+                    let _ = sender.send(Err(ClientError::ChannelClosed));
+                }
+                for ioid in channel.subscribers {
+                    self.end_subscription(ioid, SubscriptionEnd::Lost);
                 }
                 Vec::new()
             }
@@ -783,14 +832,23 @@ impl CircuitInternal {
                 };
                 let _span = debug_span!("handle_message", cid = monitor.channel_id).entered();
                 if msg.data.is_empty() {
-                    // This is a special case: The server is requesting termination
-                    // of the subscription (possibly because we asked it to). Shut down
-                    // the channel monitors.
+                    // This is a special case: The server is ending the subscription. If
+                    // we had asked it to, then there would not still be a monitor.
                     debug!(
                         "Got empty EventAddResponse: Purging subscription {}",
                         msg.subscription_id
                     );
-                    self.discard_subscription(msg.subscription_id);
+                    self.end_subscription(msg.subscription_id, SubscriptionEnd::Lost);
+                    return Vec::new();
+                }
+                if msg.status_code != ErrorCondition::Normal {
+                    // For example, when we are no longer allowed to read this. The data is
+                    // meaningless, but the subscription is still open and can recover.
+                    warn!(
+                        "Got error for subscription to {}: {}",
+                        monitor.name, msg.status_code
+                    );
+                    monitor.senders.disconnected();
                     return Vec::new();
                 }
                 let Ok(dbr) = Dbr::from_bytes(msg.data_type, msg.data_count as usize, &msg.data)
@@ -802,22 +860,14 @@ impl CircuitInternal {
                     "Got subscription {} response: {:?}",
                     msg.subscription_id, dbr
                 );
-                let transmitter = &mut self
-                    .monitors
-                    .get_mut(&msg.subscription_id)
-                    .expect("Should not have been removed anywhere except here");
-                // Send the update... don't check for failure as the client should
-                // manage subscription lifecycles itself
-                let send_result = transmitter.senders.send(dbr);
-                debug!("EventAdd Send result: {:?}", send_result);
-                if send_result.is_none() {
+                if !monitor.senders.publish(dbr) {
                     debug!(
                         "Got subscription message but all listeners have dropped. Unsubscribing."
                     );
-                    return self
-                        .create_unsubscribe_message(msg.subscription_id)
-                        .into_iter()
-                        .collect();
+                    let (name, attempt) = (monitor.name.clone(), monitor.attempt);
+                    let message = self.create_unsubscribe_message(msg.subscription_id);
+                    self.report_subscription_end(name, attempt, SubscriptionEnd::Unused);
+                    return message.into_iter().collect();
                 }
                 Vec::new()
             }
@@ -847,15 +897,37 @@ impl CircuitInternal {
     /// Discard any internal state tracking subscriptions
     ///
     /// Used when the event stream has already been closed (or you are about to close it)
-    fn discard_subscription(&mut self, ioid: Ioid) {
-        if let Some(monitor) = self.monitors.remove(&ioid) {
-            // Remove this Ioid from the channel subscriptions
-            if let Some(channel) = self.channels.get_mut(&monitor.channel_id)
-                && let Some(position) = channel.subscribers.iter().position(|v| v == &ioid)
-            {
-                channel.subscribers.swap_remove(position);
-            }
+    fn discard_subscription(&mut self, ioid: Ioid) -> Option<Monitor> {
+        let monitor = self.monitors.remove(&ioid)?;
+        // Remove this Ioid from the channel subscriptions
+        if let Some(channel) = self.channels.get_mut(&monitor.channel_id) {
+            channel.subscribers.retain(|v| *v != ioid);
         }
+        Some(monitor)
+    }
+
+    /// Discard a subscription that the server has ended, and tell the client
+    fn end_subscription(&mut self, ioid: Ioid, reason: SubscriptionEnd) {
+        if let Some(monitor) = self.discard_subscription(ioid) {
+            self.report_subscription_end(monitor.name, monitor.attempt, reason);
+        }
+    }
+
+    fn report_subscription_end(&self, name: String, attempt: u32, reason: SubscriptionEnd) {
+        let _ = self
+            .client_messages
+            .send(ClientInternalRequest::SubscriptionEnded {
+                name,
+                attempt,
+                reason,
+            });
+    }
+
+    /// Forget a channel that the server has closed, or never opened
+    fn remove_channel(&mut self, cid: ChannelId) -> Option<Channel> {
+        let channel = self.channels.remove(&cid)?;
+        self.channel_lookup.remove(&channel.name);
+        Some(channel)
     }
 }
 
@@ -897,9 +969,8 @@ struct ClientInternal {
 
     pending_reads: Requests<ReadRequest>,
     pending_writes: Requests<WriteRequest>,
-    pending_subs: Requests<SubscriptionRequest>,
-    // Keep track of which active subscriptions are associated with each IOC
-    active_subs: HashMap<SocketAddr, Vec<Ioid>>,
+    /// Every PV that we are, or are trying to be, subscribed to
+    active_subs: HashMap<String, ActiveSubscription>,
     next_internal_id: Ioid,
 }
 
@@ -945,12 +1016,60 @@ struct SubscriptionRequest {
     length: usize,
     monitor: MonitorMask,
 }
-impl RequestInfo for SubscriptionRequest {
-    type Error = ();
-    fn name(&self) -> &str {
-        &self.name
+
+/// Why a subscription ended, whilst its circuit is still open
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionEnd {
+    /// Nobody is listening to it any more
+    Unused,
+    /// The server would not open the channel
+    Refused,
+    /// The server closed the channel or the subscription
+    Lost,
+}
+
+/// How far we have got with subscribing to a PV
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionProgress {
+    /// Waiting for a while after a failure
+    BackingOff,
+    Searching,
+    /// Know which server to use, but do not have a circuit to it yet
+    Found(SocketAddr),
+    /// Sent to the circuit, whether or not anything has come back
+    Requested(SocketAddr),
+}
+
+#[derive(Debug)]
+struct ActiveSubscription {
+    request: SubscriptionRequest,
+    progress: SubscriptionProgress,
+    /// Changes with every request or delay, to recognise outdated messages about them
+    attempt: u32,
+    /// How many times in a row this has not worked
+    failures: u32,
+    requested_at: Instant,
+}
+
+impl ActiveSubscription {
+    /// Work out how long to wait after a failure, having had a value from it or not
+    fn next_delay(&mut self, was_live: bool) -> Duration {
+        if was_live && self.requested_at.elapsed() >= SUBSCRIPTION_STABLE_AFTER {
+            self.failures = 0;
+            return Duration::ZERO;
+        }
+        let delay = MIN_SUBSCRIPTION_DELAY * 2u32.saturating_pow(self.failures.min(16));
+        self.failures = self.failures.saturating_add(1);
+        delay.min(MAX_SUBSCRIPTION_DELAY)
     }
 }
+
+/// How long to wait before trying to subscribe again. Doubles with each failure in a row
+const MIN_SUBSCRIPTION_DELAY: Duration = Duration::from_secs(1);
+const MAX_SUBSCRIPTION_DELAY: Duration = Duration::from_secs(30);
+/// Losing a subscription that lasted this long does not count as a failure
+const SUBSCRIPTION_STABLE_AFTER: Duration = Duration::from_secs(5);
+
 #[derive(Debug)]
 struct Requests<T> {
     /// Requests that we don't even know the IOC for
@@ -1041,14 +1160,6 @@ impl Requests<WriteRequest> {
         }
     }
 }
-impl Requests<SubscriptionRequest> {
-    fn mark_circuit_failed(&mut self, ioc: SocketAddr) {
-        if let Some(tasks) = self.waiting_for_circuit.remove(&ioc) {
-            self.searching_for_pv.extend(tasks);
-        }
-    }
-}
-
 /// The last beacon from each server: its ID, and when it arrived
 type BeaconMap = Arc<Mutex<HashMap<SocketAddr, (u32, Instant)>>>;
 
@@ -1159,7 +1270,6 @@ impl ClientInternal {
             next_internal_id: 0,
             pending_reads: Default::default(),
             pending_writes: Default::default(),
-            pending_subs: Default::default(),
             active_subs: Default::default(),
         };
         if let Err(err) = internal.watch_beacons(beacon_port).await {
@@ -1176,8 +1286,11 @@ impl ClientInternal {
                 },
                 request = rx_i.recv() => internal.handle_internal_request(request.unwrap()),
                 Some((pv, addr)) = internal.pv_search_results.recv() => internal.handle_pv_result(&pv, addr),
+                // Finished tasks are otherwise kept until the client closes
+                Some(_) = internal.subtasks.join_next() => (),
             }
         }
+        internal.subscriptions.lock().unwrap().close();
     }
 
     async fn start_searcher(
@@ -1256,8 +1369,22 @@ impl ClientInternal {
                 );
             }
             ClientRequest::Subscribe(request) => {
-                let ioc = self.queue_ioc_search(&request.name, true);
-                self.pending_subs.add(request, ioc);
+                let name = request.name.clone();
+                if self.active_subs.contains_key(&name) {
+                    // Everyone listening to a PV shares a single subscription
+                    return;
+                }
+                self.active_subs.insert(
+                    name.clone(),
+                    ActiveSubscription {
+                        request,
+                        progress: SubscriptionProgress::Searching,
+                        attempt: 0,
+                        failures: 0,
+                        requested_at: Instant::now(),
+                    },
+                );
+                self.queue_ioc_search(&name, true);
             }
         }
     }
@@ -1302,7 +1429,11 @@ impl ClientInternal {
         // Mark anything waiting for this as now waiting for the circuit
         self.pending_reads.found_pv(name, addr);
         self.pending_writes.found_pv(name, addr);
-        self.pending_subs.found_pv(name, addr);
+        if let Some(subscription) = self.active_subs.get_mut(name)
+            && subscription.progress == SubscriptionProgress::Searching
+        {
+            subscription.progress = SubscriptionProgress::Found(addr);
+        }
         self.known_ioc.insert(name.to_string(), addr);
 
         // Temporarily remove the circuit to avoid mutable borrow of self
@@ -1325,7 +1456,13 @@ impl ClientInternal {
                 self.circuits.insert(addr, CircuitState::Pending);
                 let req = self.internal_requests.clone();
                 self.subtasks.spawn(async move {
-                    match Circuit::connect(&addr, None, None, req.clone()).await {
+                    // Includes waiting for the server to say something
+                    let limit = Duration::from_secs_f32(get_default_connection_timeout());
+                    let connect = Circuit::connect(&addr, None, None, req.clone());
+                    let result = timeout(limit, connect)
+                        .await
+                        .unwrap_or_else(|e| Err(ClientError::IO(e.into())));
+                    match result {
                         Ok(circuit) => {
                             let _ = req.send(ClientInternalRequest::OpenedCircuit(circuit));
                         }
@@ -1358,11 +1495,13 @@ impl ClientInternal {
             }
             ClientInternalRequest::CircuitOpenFailed(socket_addr) => {
                 warn!("Circuit {socket_addr} open failed, failing reads");
+                self.circuits.remove(&socket_addr);
+                self.known_ioc.retain(|_, v| *v != socket_addr);
                 self.pending_reads
                     .mark_circuit_failed(socket_addr, GetError::InternalClientError);
                 self.pending_writes
                     .mark_circuit_failed(socket_addr, PutError::InternalClientError);
-                self.pending_subs.mark_circuit_failed(socket_addr);
+                self.retry_subscriptions_to(socket_addr);
             }
             ClientInternalRequest::ReadAvailable(ioid, result) => {
                 trace!("Got read {ioid} from circuit");
@@ -1387,19 +1526,107 @@ impl ClientInternal {
                     .mark_circuit_failed(socket_addr, GetError::Closed);
                 self.pending_writes
                     .mark_circuit_failed(socket_addr, PutError::Closed);
-                // Subscriptions go back to searching for PV
-                if let Some(active_subs) = self.active_subs.remove(&socket_addr) {
-                    for ioid in active_subs {
-                        if let Some(request) = self.pending_subs.dispatched.remove(&ioid) {
-                            // Retry this subscription
-                            debug!("Resubmitting subscription to {}", request.name);
-                            let ioc = self.queue_ioc_search(&request.name, true);
-                            self.pending_subs.add(request, ioc);
+                self.retry_subscriptions_to(socket_addr);
+            }
+            ClientInternalRequest::SubscriptionEnded {
+                name,
+                attempt,
+                reason,
+            } => {
+                if !matches!(self.active_subs.get(&name), Some(s) if s.attempt == attempt) {
+                    return;
+                }
+                debug!("Subscription to {name} ended: {reason:?}");
+                match reason {
+                    // Somebody could have started listening again since
+                    SubscriptionEnd::Unused => {
+                        if !self.drop_unused_subscription(&name) {
+                            self.search_for_subscription(&name);
                         }
                     }
-                };
+                    SubscriptionEnd::Refused | SubscriptionEnd::Lost => {
+                        self.known_ioc.remove(&name);
+                        self.retry_subscription(&name);
+                    }
+                }
+            }
+            ClientInternalRequest::RetrySubscription(name, attempt) => {
+                if matches!(self.active_subs.get(&name), Some(s) if s.attempt == attempt)
+                    && !self.drop_unused_subscription(&name)
+                {
+                    self.search_for_subscription(&name);
+                }
             }
         }
+    }
+
+    /// Forget about a subscription if nobody is listening to it. Returns `true` if so.
+    fn drop_unused_subscription(&mut self, name: &str) -> bool {
+        // New listeners are added with this locked, before asking us to subscribe. So,
+        // either we see them here, or will get their request after having forgotten this.
+        let unused = self
+            .subscriptions
+            .lock()
+            .unwrap()
+            .get(name)
+            .reset_if_unused();
+        if unused {
+            debug!("Nobody is listening to {name} any more");
+            self.active_subs.remove(name);
+        }
+        unused
+    }
+
+    /// Start looking for the server of a subscription, or use one that we know about
+    fn search_for_subscription(&mut self, name: &str) {
+        if let Some(subscription) = self.active_subs.get_mut(name) {
+            subscription.progress = SubscriptionProgress::Searching;
+            self.queue_ioc_search(name, true);
+        }
+    }
+
+    /// A subscription stopped working. Tell its listeners, then try again after a while
+    fn retry_subscription(&mut self, name: &str) {
+        if self.drop_unused_subscription(name) {
+            return;
+        }
+        let was_live = self.subscriptions.lock().unwrap().get(name).disconnected();
+        let Some(subscription) = self.active_subs.get_mut(name) else {
+            return;
+        };
+        let delay = subscription.next_delay(was_live);
+        if delay.is_zero() {
+            self.search_for_subscription(name);
+            return;
+        }
+        debug!("Trying to subscribe to {name} again in {delay:?}");
+        subscription.progress = SubscriptionProgress::BackingOff;
+        subscription.attempt = subscription.attempt.wrapping_add(1);
+        let retry =
+            ClientInternalRequest::RetrySubscription(name.to_string(), subscription.attempt);
+        let requests = self.internal_requests.clone();
+        self.subtasks.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = requests.send(retry);
+        });
+    }
+
+    /// Retry everything that was relying on a circuit
+    fn retry_subscriptions_to(&mut self, address: SocketAddr) {
+        for name in self.subscriptions_where(|progress| {
+            progress == SubscriptionProgress::Found(address)
+                || progress == SubscriptionProgress::Requested(address)
+        }) {
+            self.retry_subscription(&name);
+        }
+    }
+
+    fn subscriptions_where(&self, f: impl Fn(SubscriptionProgress) -> bool) -> Vec<String> {
+        self.active_subs
+            .iter()
+            .filter(|(_, subscription)| f(subscription.progress))
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     fn send_outstanding_requests_for(&mut self, circuit: &Circuit) {
@@ -1433,24 +1660,21 @@ impl ClientInternal {
             self.pending_writes.dispatched(ioid, request);
         }
 
-        trace!("Pending subs: {:?}", self.pending_subs);
-        // Go through all open subscription requests
-        for request in self.pending_subs.get_waiting_for(circuit.address) {
-            trace!("Sending outstanding request {request:?}");
-            let ioid = wrapping_inplace_add(&mut internal_ioid);
-            // Get the senders for this
-            let senders = self
-                .subscriptions
-                .lock()
-                .unwrap()
-                .get_senders(&request.name);
-
-            circuit.subscribe_spawn(request.clone(), senders);
-            self.pending_subs.dispatched(ioid, request);
-            self.active_subs
-                .entry(circuit.address)
-                .or_default()
-                .push(ioid);
+        // Go through all subscriptions that were waiting for this
+        let found = SubscriptionProgress::Found(circuit.address);
+        for name in self.subscriptions_where(|progress| progress == found) {
+            if self.drop_unused_subscription(&name) {
+                continue;
+            }
+            let senders = self.subscriptions.lock().unwrap().get(&name).clone();
+            let Some(subscription) = self.active_subs.get_mut(&name) else {
+                continue;
+            };
+            trace!("Sending outstanding request {subscription:?}");
+            subscription.progress = SubscriptionProgress::Requested(circuit.address);
+            subscription.attempt = subscription.attempt.wrapping_add(1);
+            subscription.requested_at = Instant::now();
+            circuit.subscribe_spawn(subscription.request.clone(), subscription.attempt, senders);
         }
         self.next_internal_id = internal_ioid;
     }
@@ -1529,6 +1753,14 @@ enum ClientInternalRequest {
     ReadAvailable(Ioid, Result<Dbr, ClientError>),
     /// A write was completed, along with the result
     WriteComplete(Ioid, Result<(), ClientError>),
+    /// A subscription is no longer active, but its circuit still is
+    SubscriptionEnded {
+        name: String,
+        attempt: u32,
+        reason: SubscriptionEnd,
+    },
+    /// Try again with a subscription, after waiting for a while
+    RetrySubscription(String, u32),
 }
 
 pub struct Client {
@@ -1665,11 +1897,13 @@ impl Client {
     ///
     /// Events will arrive once a connection is made.
     ///
-    /// If the connection is closed, then a message with the inner
-    /// [Option<Dbr>] of `None` will be sent. No further messages will
-    /// be sent until reconnection, unless the client object itself is
-    /// closed (at which point the outer [broadcast::Receiver] will
-    /// return it's [broadcast::error::RecvError]).
+    /// If the connection is lost then nothing more will arrive until
+    /// reconnection. Use [`Subscription::connection`] to find out when
+    /// this happens. If the client itself is closed, then receiving
+    /// returns an error.
+    ///
+    /// Subscribing to the same PV several times uses a single
+    /// subscription on the server.
     ///
     /// To unsubscribe, drop the receiver.
     ///
@@ -1677,7 +1911,8 @@ impl Client {
     where
         T: for<'a> TryFrom<&'a DbrValue>,
     {
-        let (rec, _) = self.subscriptions.lock().unwrap().get_receivers(name);
+        let (initial, receiver, connection) =
+            self.subscriptions.lock().unwrap().get(name).subscribe();
         let _ = self
             .internal_requests
             .send(ClientRequest::Subscribe(SubscriptionRequest {
@@ -1687,7 +1922,7 @@ impl Client {
                 length: 0,
                 monitor: MonitorMask::VALUE,
             }));
-        Subscription::new(rec)
+        Subscription::with_connection(initial, receiver, connection)
     }
 
     /// Request a Watcher for a specific PV, by name
@@ -1699,11 +1934,15 @@ impl Client {
     /// ([`Watcher::borrow`] and [`Watcher::borrow_and_update`]) will
     /// fail with [`WatcherError::Uninitialised`] until the first value
     /// arrives.
+    ///
+    /// If the connection is lost then the last value can still be read. Use
+    /// [`Watcher::is_connected`] or [`Watcher::connection`] to tell whether
+    /// it is live.
     pub fn watch<T>(&self, name: &str) -> Watcher<T>
     where
         T: Clone + for<'a> TryFrom<&'a DbrValue>,
     {
-        let (_, rec) = self.subscriptions.lock().unwrap().get_receivers(name);
+        let (receiver, connection) = self.subscriptions.lock().unwrap().get(name).watch();
         let _ = self
             .internal_requests
             .send(ClientRequest::Subscribe(SubscriptionRequest {
@@ -1713,7 +1952,7 @@ impl Client {
                 length: 0,
                 monitor: MonitorMask::VALUE,
             }));
-        Watcher::new(rec)
+        Watcher::with_connection(receiver, connection)
     }
 }
 
@@ -1856,7 +2095,7 @@ mod tests {
             .try_init();
         let mut provider = IntercomProvider::new();
         let pv = provider.add_pv("TEST", 10i8).unwrap();
-        let (client, server) = connected_client_server(provider).await;
+        let (client, _server) = connected_client_server(provider).await;
         let mut monitor = client.subscribe::<i16>("TEST");
 
         assert_eq!(monitor.recv().await.unwrap(), 10i16);

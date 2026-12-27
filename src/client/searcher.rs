@@ -204,8 +204,8 @@ impl Searcher {
     /// Queue a search for a specific PV, never expiring until found
     ///
     /// Results will only be sent back through the [`Searcher::report_to`]
-    /// channel. Negative search results will never be sent for anything
-    /// requested this way.
+    /// channel. This never causes a negative result to be sent, but there
+    /// can still be one from a [`Searcher::queue_search`] for the same PV.
     pub fn queue_search_until_found(&self, name: String) {
         let _ = self.pending_requests.send(SearchRequest {
             name,
@@ -243,7 +243,10 @@ impl std::error::Error for CouldNotFindError {}
 struct SearchAttempt {
     name: String,
     // attempts: u8,
+    /// When to give up on everyone waiting for a definite answer, if anyone is
     search_expires_at: Option<Instant>,
+    /// Keep searching after that? Set if anyone wants this found however long it takes
+    eternal: bool,
     active_searches: Vec<u32>,
     next_search_at: Instant,
     /// A list of explicit channels waiting for this result
@@ -269,6 +272,7 @@ impl Default for SearchAttempt {
         SearchAttempt {
             name: String::new(),
             search_expires_at: None,
+            eternal: false,
             active_searches: Vec::new(),
             next_search_at: Instant::now(),
             requesters: Vec::new(),
@@ -327,13 +331,14 @@ impl SearcherInternal {
                 .entry(request.name.clone())
                 .or_insert_with(|| SearchAttempt {
                     name: request.name.clone(),
-                    search_expires_at: if request.eternal {
-                        None
-                    } else {
-                        self.timeout.map(|t| Instant::now() + t)
-                    },
                     ..Default::default()
                 });
+            // Requests of both kinds can end up sharing a search
+            if request.eternal {
+                info.eternal = true;
+            } else if info.search_expires_at.is_none() {
+                info.search_expires_at = self.timeout.map(|t| Instant::now() + t);
+            }
             // Give the requester a place to wait for replies
             if let Some(one) = request.single_report_to {
                 info.requesters.push(one);
@@ -416,6 +421,10 @@ impl SearcherInternal {
                 }
                 if let Some(ref channel) = self.report_to {
                     let _ = channel.send((v.name.clone(), None));
+                }
+                if v.eternal {
+                    v.search_expires_at = None;
+                    return true;
                 }
                 // And then remove from the in-flight register
                 for id in v.active_searches.iter() {
