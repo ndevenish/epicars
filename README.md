@@ -73,6 +73,10 @@ What is currently present:
 - A `Client`, to find, read, write and subscribe to PVs on other CA servers and IOCs.
   Subscriptions reconnect by themselves, and can tell you whether their value is still
   being kept up to date. This is newer and less tested than the server.
+- A CA repeater, which clients need in order to find out quickly about servers starting. If
+  there is not one running, then the `Client` launches `caRepeater` from EPICS base if it is
+  installed, or otherwise does this job itself. Use `ClientBuilder` to change this. To always
+  have one running without EPICS base, use the included `epicars-repeater` program.
 
 What this doesn't do (yet):
 - Match exact behaviours of epics-base in terms of translation, error handling, and

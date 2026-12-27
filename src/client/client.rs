@@ -27,14 +27,15 @@ use tracing::{debug, debug_span, error, trace, warn};
 
 use crate::{
     client::{
-        Searcher, SearcherBuilder, Subscription, Watcher,
+        RepeaterMode, Searcher, SearcherBuilder, Subscription, Watcher,
+        repeater::RepeaterKeeper,
         searcher::CouldNotFindError,
         subscription::{PvSenders, SubscriptionKeeper},
     },
     dbr::{Dbr, DbrBasicType, DbrCategory, DbrType, DbrValue},
     messages::{
-        self, Access, AsBytes, CAMessage, ClientMessage, ErrorCondition, Message, MonitorMask,
-        RepeaterConfirm, RepeaterRegister, RsrvIsUp,
+        self, Access, CAMessage, ClientMessage, ErrorCondition, Message, MonitorMask,
+        RepeaterConfirm, RsrvIsUp,
     },
     utils::{
         get_default_beacon_port, get_default_connection_timeout, get_default_server_port,
@@ -1256,9 +1257,6 @@ impl Requests<WriteRequest> {
 /// The last beacon from each server: its ID, and when it arrived
 type BeaconMap = Arc<Mutex<HashMap<SocketAddr, (u32, Instant)>>>;
 
-/// How often to register with the CA repeater, in case it has (re)started
-const REPEATER_REGISTER_PERIOD: Duration = Duration::from_secs(10);
-
 /// The least time between reacting to beacons, however many servers are (re)starting
 const BEACON_REACTION_PERIOD: Duration = Duration::from_secs(1);
 
@@ -1285,10 +1283,10 @@ fn is_beacon_anomaly(previous: Option<(u32, Instant)>, id: u32, now: Instant) ->
 /// it: only one of the sockets sharing a port gets each unicast packet, so we
 /// would take the registrations of other clients away from the repeater.
 ///
-/// Without a repeater we get no beacons, but start getting them if one appears.
+/// Without a repeater we get no beacons, so `repeater` makes sure that there is one if it can.
 async fn receive_beacons(
     socket: UdpSocket,
-    repeater_port: u16,
+    mut repeater: RepeaterKeeper,
     beacons: BeaconMap,
     client: mpsc::UnboundedSender<ClientInternalRequest>,
 ) {
@@ -1298,12 +1296,7 @@ async fn receive_beacons(
     let spread = Duration::from_millis(spread.into());
     let mut last_reaction: Option<tokio::time::Instant> = None;
     let mut react_at: Option<tokio::time::Instant> = None;
-    let register = RepeaterRegister {
-        client_ip: Ipv4Addr::LOCALHOST,
-    }
-    .as_bytes();
-    let mut register_timer = tokio::time::interval(REPEATER_REGISTER_PERIOD);
-    let mut registered = false;
+    let mut register_at = tokio::time::Instant::now();
     let mut buf: Vec<u8> = vec![0; 0xFFFF];
     loop {
         let (size, addr) = select! {
@@ -1315,11 +1308,8 @@ async fn receive_beacons(
                 let _ = client.send(ClientInternalRequest::ServersChanged);
                 continue;
             },
-            _ = register_timer.tick() => {
-                let repeater = (Ipv4Addr::LOCALHOST, repeater_port);
-                if let Err(e) = socket.send_to(&register, repeater).await {
-                    debug!("Could not register with CA repeater: {e}");
-                }
+            _ = tokio::time::sleep_until(register_at) => {
+                register_at = tokio::time::Instant::now() + repeater.register(&socket).await;
                 continue;
             },
             r = socket.recv_from(&mut buf) => match r {
@@ -1357,10 +1347,7 @@ async fn receive_beacons(
                 }
                 input = rest;
             } else if let Ok((rest, _)) = RepeaterConfirm::parse(input) {
-                if !registered {
-                    debug!("Registered with CA repeater on port {repeater_port}");
-                    registered = true;
-                }
+                repeater.confirm();
                 input = rest;
             } else {
                 break; // e.g. the repeater checking whether we are still here
@@ -1373,7 +1360,7 @@ impl ClientInternal {
     async fn start(
         cancel_token: CancellationToken,
         search_port: u16,
-        beacon_port: u16,
+        repeater: RepeaterKeeper,
         broadcast_addresses: Option<Vec<SocketAddr>>,
         subscriptions: Arc<Mutex<SubscriptionKeeper>>,
         started: oneshot::Sender<Result<mpsc::UnboundedSender<ClientRequest>, io::Error>>,
@@ -1414,7 +1401,7 @@ impl ClientInternal {
             pending_writes: Default::default(),
             active_subs: Default::default(),
         };
-        if let Err(err) = internal.watch_beacons(beacon_port).await {
+        if let Err(err) = internal.watch_beacons(repeater).await {
             warn!("Failed to create beacon watcher, will run without: {err:?}");
         }
 
@@ -1458,7 +1445,7 @@ impl ClientInternal {
     }
 
     /// Watch for beacons, and record their ID and timestamp into the client map
-    async fn watch_beacons(&mut self, repeater_port: u16) -> Result<(), io::Error> {
+    async fn watch_beacons(&mut self, repeater: RepeaterKeeper) -> Result<(), io::Error> {
         // Bind the socket first, so that we know early if it fails
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let beacon_map = self.observed_beacons.clone();
@@ -1467,7 +1454,7 @@ impl ClientInternal {
         self.subtasks.spawn(async move {
             select! {
                 _ = stop.cancelled() => (),
-                _ = receive_beacons(socket, repeater_port, beacon_map, client) => (),
+                _ = receive_beacons(socket, repeater, beacon_map, client) => (),
             }
         });
         Ok(())
@@ -1961,23 +1948,82 @@ pub enum ClientError {
     WriteFailed(u32),
 }
 
+/// Settings for a [`Client`], for when the defaults are not suitable
+#[derive(Debug, Clone)]
+pub struct ClientBuilder {
+    search_port: u16,
+    broadcast_addresses: Option<Vec<SocketAddr>>,
+    repeater_mode: RepeaterMode,
+    repeater_port: u16,
+}
+
+impl Default for ClientBuilder {
+    fn default() -> Self {
+        ClientBuilder {
+            search_port: get_default_server_port(),
+            broadcast_addresses: None,
+            repeater_mode: RepeaterMode::default(),
+            repeater_port: get_default_beacon_port(),
+        }
+    }
+}
+
+impl ClientBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn search_port(mut self, port: u16) -> Self {
+        self.search_port = port;
+        self
+    }
+    /// Specify addresses to search, instead of the default ones
+    pub fn broadcast_to(mut self, addresses: Vec<SocketAddr>) -> Self {
+        self.broadcast_addresses = Some(addresses);
+        self
+    }
+    /// What to do about receiving beacons, which can include launching a program
+    pub fn repeater_mode(mut self, mode: RepeaterMode) -> Self {
+        self.repeater_mode = mode;
+        self
+    }
+    /// The port of the CA repeater, instead of `EPICS_CA_REPEATER_PORT` or 5065
+    pub fn repeater_port(mut self, port: u16) -> Self {
+        self.repeater_port = port;
+        self
+    }
+    pub async fn start(self) -> Result<Client, io::Error> {
+        Client::start(self).await
+    }
+}
+
 impl Client {
+    /// Start a client with the default settings
+    ///
+    /// If there is no CA repeater on this host then this will provide one, which can mean
+    /// launching `caRepeater`. See [`RepeaterMode`], and [`ClientBuilder`] to change this.
     pub async fn new() -> Result<Client, io::Error> {
-        Self::new_with(get_default_server_port(), None).await
+        ClientBuilder::new().start().await
     }
     pub async fn new_with(
         search_port: u16,
         broadcast_addresses: Option<Vec<SocketAddr>>,
     ) -> Result<Client, io::Error> {
-        Self::start(search_port, get_default_beacon_port(), broadcast_addresses).await
+        ClientBuilder {
+            search_port,
+            broadcast_addresses,
+            ..Default::default()
+        }
+        .start()
+        .await
     }
 
-    async fn start(
-        search_port: u16,
-        beacon_port: u16,
-        broadcast_addresses: Option<Vec<SocketAddr>>,
-    ) -> Result<Client, io::Error> {
+    async fn start(settings: ClientBuilder) -> Result<Client, io::Error> {
         let cancel = CancellationToken::new();
+        let repeater = RepeaterKeeper::new(
+            settings.repeater_mode,
+            settings.repeater_port,
+            cancel.clone(),
+        );
         // A way to get the "Launched OK" message back
         let (result_tx, result_rx) = oneshot::channel();
 
@@ -1988,9 +2034,9 @@ impl Client {
         let handle = tokio::spawn(async move {
             ClientInternal::start(
                 internal_cancel,
-                search_port,
-                beacon_port,
-                broadcast_addresses,
+                settings.search_port,
+                repeater,
+                settings.broadcast_addresses,
                 inner_subscriptions,
                 result_tx,
             )
@@ -2152,7 +2198,11 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{BeaconMap, Circuit, ClientInternalRequest, is_beacon_anomaly, receive_beacons};
+    use super::{
+        BeaconMap, Circuit, ClientBuilder, ClientInternalRequest, RepeaterKeeper,
+        is_beacon_anomaly, receive_beacons,
+    };
+    use crate::client::RepeaterMode;
     use crate::dbr::DbrCategory;
     use crate::messages::{
         self, AsBytes, CAMessage, RepeaterConfirm, RepeaterRegister, RsrvIsUp, parse_search_packet,
@@ -2175,7 +2225,11 @@ mod tests {
             .with_max_level(LevelFilter::DEBUG)
             .try_init();
 
-        let mut client = Client::new().await.unwrap();
+        let mut client = ClientBuilder::new()
+            .repeater_mode(RepeaterMode::RegisterOnly)
+            .start()
+            .await
+            .unwrap();
         client.stop().await;
     }
 
@@ -2186,8 +2240,9 @@ mod tests {
         let port = repeater.local_addr().unwrap().port();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let beacons = BeaconMap::default();
+        let keeper = RepeaterKeeper::new(RepeaterMode::RegisterOnly, port, Default::default());
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(receive_beacons(socket, port, beacons.clone(), tx));
+        let task = tokio::spawn(receive_beacons(socket, keeper, beacons.clone(), tx));
 
         let mut buf = [0; 100];
         let (size, client) = repeater.recv_from(&mut buf).await.unwrap();
@@ -2247,13 +2302,13 @@ mod tests {
     async fn client_with_repeater() -> (Client, UdpSocket, SocketAddr, UdpSocket) {
         let repeater = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let search = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client = Client::start(
-            0,
-            repeater.local_addr().unwrap().port(),
-            Some(vec![search.local_addr().unwrap()]),
-        )
-        .await
-        .unwrap();
+        let client = ClientBuilder::new()
+            .repeater_mode(RepeaterMode::RegisterOnly)
+            .repeater_port(repeater.local_addr().unwrap().port())
+            .broadcast_to(vec![search.local_addr().unwrap()])
+            .start()
+            .await
+            .unwrap();
         let (_, address) = repeater.recv_from(&mut [0; 100]).await.unwrap();
         (client, repeater, address, search)
     }

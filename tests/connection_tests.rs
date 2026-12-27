@@ -9,10 +9,10 @@ use std::{
 };
 
 use epicars::{
-    Client, Provider, ServerBuilder, ServerEvent, ServerHandle,
+    Client, ClientBuilder, Provider, ServerBuilder, ServerEvent, ServerHandle,
     client::{
         ConnectionState::{self, *},
-        ConnectionWatcher,
+        ConnectionWatcher, RepeaterMode,
     },
     dbr::{Dbr, DbrCategory, DbrType, DbrValue},
     messages::{self, AsBytes, ErrorCondition, Message, parse_search_packet},
@@ -66,7 +66,10 @@ async fn directed_client(port: Arc<AtomicU16>) -> Client {
             }
         }
     });
-    Client::new_with(address.port(), Some(vec![address]))
+    ClientBuilder::new()
+        .broadcast_to(vec![address])
+        .repeater_mode(RepeaterMode::RegisterOnly)
+        .start()
         .await
         .unwrap()
 }

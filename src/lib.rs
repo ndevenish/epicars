@@ -92,13 +92,16 @@
 //!     https://docs.epics-controls.org/en/latest/internal/ca_protocol.html#payload-data-types
 
 pub mod client;
-pub use crate::client::Client;
+pub use crate::client::{Client, ClientBuilder};
 
 pub mod dbr;
 
 pub mod messages;
 
 pub use crate::providers::Provider;
+
+mod repeater;
+pub use crate::repeater::Repeater;
 
 mod server;
 pub use crate::server::Server;

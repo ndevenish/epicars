@@ -4,12 +4,12 @@ use socket2::{Domain, Protocol, Type};
 use std::{
     env,
     io::{self},
-    net::{SocketAddr, ToSocketAddrs},
+    net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
 };
 use tokio::net::UdpSocket;
 use tracing::{debug, warn};
 
-use crate::{Client, Provider, ServerBuilder, ServerHandle};
+use crate::{Client, ClientBuilder, Provider, ServerBuilder, ServerHandle, client::RepeaterMode};
 use tracing::info;
 
 pub(crate) fn new_reusable_udp_socket<T: ToSocketAddrs>(address: T) -> io::Result<UdpSocket> {
@@ -143,16 +143,14 @@ where
         server.connection_port(),
         server.search_port()
     );
-    let client = Client::new_with(
-        server.search_port(),
-        Some(vec![
-            format!("127.0.0.1:{}", server.search_port())
-                .parse()
-                .unwrap(),
-        ]),
-    )
-    .await
-    .unwrap();
+    let client = ClientBuilder::new()
+        .search_port(server.search_port())
+        .broadcast_to(vec![(Ipv4Addr::LOCALHOST, server.search_port()).into()])
+        // This server has no beacons, so leave the rest of the host alone
+        .repeater_mode(RepeaterMode::RegisterOnly)
+        .start()
+        .await
+        .unwrap();
     (client, server)
 }
 

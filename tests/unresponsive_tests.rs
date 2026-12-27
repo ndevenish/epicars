@@ -5,10 +5,10 @@
 use std::{sync::Arc, time::Duration};
 
 use epicars::{
-    Client, ServerBuilder,
+    ClientBuilder, ServerBuilder,
     client::{
         ConnectionState::{self, *},
-        GetError,
+        GetError, RepeaterMode,
     },
     dbr::DbrBasicType,
     messages::{self, AsBytes, Message, parse_search_packet},
@@ -79,7 +79,10 @@ async fn states(outage: Option<(Duration, Duration)>) -> Vec<(ConnectionState, D
         }
     });
 
-    let client = Client::new_with(search_address.port(), Some(vec![search_address]))
+    let client = ClientBuilder::new()
+        .broadcast_to(vec![search_address])
+        .repeater_mode(RepeaterMode::RegisterOnly)
+        .start()
         .await
         .unwrap();
     let watcher = client.watch::<i32>("TEST");
@@ -139,7 +142,10 @@ async fn time_to_fail(open_channel: bool) -> Duration {
             stream.write_all(&reply).await.unwrap();
         }
     });
-    let client = Client::new_with(search_address.port(), Some(vec![search_address]))
+    let client = ClientBuilder::new()
+        .broadcast_to(vec![search_address])
+        .repeater_mode(RepeaterMode::RegisterOnly)
+        .start()
         .await
         .unwrap();
     let start = Instant::now();
