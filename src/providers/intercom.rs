@@ -148,6 +148,9 @@ struct PV {
     /// client::receivers::Watcher; possible rework later.
     watcher: watch::Sender<Option<Dbr>>,
     /// Trigger channel, to notify the server there is a new broadcast available
+    ///
+    /// Keyed by an ID this provider allocated, so that two servers sharing this PV cannot
+    /// evict each other - see [`SubscriberId`].
     triggers: HashMap<SubscriberId, mpsc::Sender<String>>,
     /// The EPICS record type, for CLASS_NAME responses
     epics_record_type: Option<String>,
@@ -633,7 +636,7 @@ mod tests {
         Provider,
         dbr::{DBR_BASIC_INT, DbrBasicType, DbrValue},
         messages::MonitorMask,
-        providers::{IntercomProvider, intercom::Intercom},
+        providers::{IntercomProvider, SubscriberId, intercom::Intercom},
         value::{
             Value,
             meta::{Alarm, Meta},
@@ -646,14 +649,15 @@ mod tests {
         pv_name: &str,
         trigger_depth: usize,
     ) -> (
+        SubscriberId,
         mpsc::Receiver<String>,
         tokio::sync::broadcast::Receiver<(Value, Meta)>,
     ) {
         let (trigger, triggers) = mpsc::channel(trigger_depth);
-        let (_, updates) = provider
+        let (subscriber, updates) = provider
             .monitor_value(pv_name, DBR_BASIC_INT, 1, MonitorMask::default(), trigger)
             .unwrap();
-        (triggers, updates)
+        (subscriber, triggers, updates)
     }
 
     /// How many triggers the provider still holds for a PV.
@@ -721,7 +725,7 @@ mod tests {
         let mut provider = IntercomProvider::new();
         let value = provider.add_pv("COUNT", 0i32).unwrap();
         // Depth 1, so only the first of these three stores can enqueue a trigger
-        let (mut triggers, mut updates) = monitor(&mut provider, "COUNT", 1);
+        let (_subscriber, mut triggers, mut updates) = monitor(&mut provider, "COUNT", 1);
 
         value.store(1);
         value.store(2);
@@ -745,12 +749,44 @@ mod tests {
         }
     }
 
+    /// Subscription IDs come from the provider, so two subscriptions to one PV never
+    /// collide - including two servers doing it through their own clone of the provider,
+    /// which is what used to break.
+    #[test]
+    fn subscriber_ids_are_unique_and_cancel_independently() {
+        assert_ne!(SubscriberId::new(), SubscriberId::new());
+
+        let mut provider = IntercomProvider::new();
+        let value = provider.add_pv("COUNT", 0i32).unwrap();
+        // A second handle on the same state, as each server's circuit holds
+        let mut shared = provider.clone();
+
+        let (first, mut first_triggers, _first_updates) = monitor(&mut provider, "COUNT", 4);
+        let (second, mut second_triggers, _second_updates) = monitor(&mut shared, "COUNT", 4);
+        assert_ne!(first, second);
+        assert_eq!(trigger_count(&provider, "COUNT"), 2);
+
+        value.store(1);
+        assert_eq!(first_triggers.try_recv().unwrap(), "COUNT");
+        assert_eq!(second_triggers.try_recv().unwrap(), "COUNT");
+
+        // Cancelling one leaves the other running
+        provider.cancel_monitor_value("COUNT", first, DBR_BASIC_INT, 1);
+        assert_eq!(trigger_count(&provider, "COUNT"), 1);
+        value.store(2);
+        assert!(first_triggers.try_recv().is_err());
+        assert_eq!(second_triggers.try_recv().unwrap(), "COUNT");
+
+        shared.cancel_monitor_value("COUNT", second, DBR_BASIC_INT, 1);
+        assert_eq!(trigger_count(&provider, "COUNT"), 0);
+    }
+
     /// A *closed* trigger, unlike a full one, is dropped - that subscriber is gone.
     #[test]
     fn store_drops_closed_triggers() {
         let mut provider = IntercomProvider::new();
         let value = provider.add_pv("COUNT", 0i32).unwrap();
-        let (triggers, _updates) = monitor(&mut provider, "COUNT", 4);
+        let (_subscriber, triggers, _updates) = monitor(&mut provider, "COUNT", 4);
         assert_eq!(trigger_count(&provider, "COUNT"), 1);
 
         drop(triggers);
@@ -813,7 +849,7 @@ mod tests {
             .minimum_length(4)
             .build()
             .unwrap();
-        let (_triggers, mut updates) = monitor(&mut provider, "ARRAY", 4);
+        let (_subscriber, _triggers, mut updates) = monitor(&mut provider, "ARRAY", 4);
 
         array.store(vec![7i32, 8]);
         let (value, meta) = updates.try_recv().unwrap();
