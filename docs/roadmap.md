@@ -21,7 +21,6 @@ Steps 0 and 1 are done. **Step 2 is next**, and nothing in it has been started.
 
 Not yet checked, for want of a suitable machine:
 
-- **Linux.** Step 1 was only tested on macOS. CI runs on pushes to `main` and on pull requests.
 - **Beacons over a real network, and launching the real `caRepeater`.** On a host with
   epics-base and no repeater running, run the `camonitor` example with `-v`, then restart an IOC.
   Expect `Launched caRepeater`, then `may have just appeared` when the IOC returns.
@@ -29,7 +28,7 @@ Not yet checked, for want of a suitable machine:
 
 The client example in `src/lib.rs` is also a doctest, which searches the real network. It fails
 with `CouldNotFindIOC` where a firewall blocks incoming broadcasts, as on the development Mac.
-It did so before step 1 too.
+It did so before step 1 too, and passes in CI, on Linux.
 
 Known gaps in the client:
 
