@@ -163,6 +163,42 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   `TimedOut` after the connection timeout. Waiting for a write to complete has no limit, as it can
   legitimately take minutes, e.g. to move a motor.
 
+### CA repeater
+
+Beacons arrive on UDP port 5065, which only one program on a host can own. That is the repeater,
+and it passes them on to every client there. We only register with one that already exists, so on
+a host without epics-base we get no beacons, and 1.11 does nothing.
+
+- [ ] **1.13 Write a repeater.** Bind port 5065 exclusively, as sharing it breaks other clients
+  (PR #5). Confirm registrations, which must come from this host, and pass on every beacon to
+  every registered client. Fill in the server's address if the beacon leaves it out, because
+  forwarding hides who sent it. Forget clients that have gone: the usual check is whether their
+  port can be bound, which means that they have. (The protocol document has this backwards.)
+  Failing to send to one client must not affect the others.
+- [ ] **1.14 Make sure that there is a repeater.** At startup, and again at each registration, so
+  that a repeater which goes away is replaced:
+  1. If port 5065 is in use, register with whatever has it. Warn if it never confirms.
+  2. Otherwise look for `caRepeater` on the `PATH`, start it detached from us, and register. As
+     it outlives us, C clients keep getting beacons after we exit. They are the ones that would
+     not notice a repeater going away, and are mostly on hosts that have this installed.
+  3. If there is none, or it does not confirm within a few seconds, become the repeater, for as
+     long as the client is running. Other epicars clients will take over when it stops.
+
+  If two clients do this at once, whichever fails to bind the port registers with the other.
+- [ ] **1.15 Let the application choose**, when building the client:
+  - *Automatic*, the default: all of 1.14.
+  - *No launching*: never start another program, but still become the repeater if needed.
+  - *Register only*: what we do now, for where the repeater is managed separately.
+  - *Direct*: listen on port 5065 without forwarding, for when this is the only client on the
+    host, such as in a container. Not for normal use, as it stops a repeater from starting.
+- [ ] **1.16 Standalone repeater program**, a thin wrapper around 1.13, for hosts that should
+  always have one but do not have epics-base.
+
+*Done when* beacons reach two epicars clients on a host with no `caRepeater`, and still reach the
+second after the first one stops; and, with epics-base, `caRepeater` gets started, outlives the
+client, and works for both kinds of client. **The second part needs a machine with epics-base.**
+Use a different port in tests, so that they do not disturb a real repeater.
+
 ## Step 2: merge the PVA work so far
 
 - [ ] **2.1 Review and merge `claude_pva`.** It is based on current `main` and holds PVA plan
@@ -271,7 +307,8 @@ The CA client moves first, so that the PVA client is written once, in the final 
 - [ ] **6.1 Extract the CA client circuit.** Its handlers hold tokio reply channels, so return
   events instead (`Reply { id, .. }`, `Update`, `StateChanged`) and let the driver deliver them.
 - [ ] **6.2 Extract search and connection management**: search timing, backoff, known servers
-  and resubscription, for either protocol.
+  and resubscription, for either protocol. Include recognising from beacons that a server has
+  appeared (1.11), but not the repeater, which only makes sense with an operating system.
 - [ ] **6.3 Make `Watcher` and `Subscription` protocol-neutral**, holding a neutral value with
   its metadata.
   *Done when* the desktop client runs on 6.1 to 6.3 and every step 1 test still passes.
@@ -285,6 +322,8 @@ The CA client moves first, so that the PVA client is written once, in the final 
 - [ ] **7.1 Client driver** on 6.1 to 6.4. The loop type-checks for `thumbv6m`. The number of
   servers is fixed at compile time: at 2 KB each way, 8 connections use 32 KB of the RP2040's
   264 KB, before the heap and network stack. Enforce the message size limit from 3.5.
+  Get CA beacons by listening on port 5065 directly, as in 1.15: there are no other clients to
+  share it with.
 - [ ] **7.2 RP2040 example** that watches a PV and shows when it is disconnected.
   *Done when* it works on a real board, including across a server restart.
 
