@@ -43,6 +43,32 @@ async fn test_events() {
     server.stop().await.unwrap();
 }
 
+/// Two servers sharing one provider must not steal each other's subscriptions.
+#[tokio::test]
+async fn two_servers_over_one_provider_each_get_their_own_monitors() {
+    let mut provider = IntercomProvider::new();
+    let pv = provider.add_pv("SHARED", 0i32).unwrap();
+    let (first_client, _first) = connected_client_server(provider.clone()).await;
+    let (second_client, _second) = connected_client_server(provider).await;
+
+    // Each subscription opens with the current value
+    let mut first_sub = first_client.subscribe::<i32>("SHARED");
+    assert_eq!(first_sub.recv().await.unwrap(), 0);
+    let mut second_sub = second_client.subscribe::<i32>("SHARED");
+    assert_eq!(second_sub.recv().await.unwrap(), 0);
+
+    pv.store(413i32);
+
+    for (name, sub) in [("first", &mut first_sub), ("second", &mut second_sub)] {
+        select! {
+            _ = tokio::time::sleep(Duration::from_secs(4)) => {
+                panic!("{name} server's subscriber never got the update")
+            }
+            value = sub.recv() => assert_eq!(value.unwrap(), 413),
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_read_written_strings() {
     // Note: Have seen cases where see to get rogue null bytes in the PV?

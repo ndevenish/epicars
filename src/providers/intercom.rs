@@ -17,6 +17,7 @@ use crate::{
     client::Watcher,
     dbr::{DBR_CLASS_NAME, Dbr, DbrBasicType, DbrType, DbrValue, DefaultEpicsClass, Status},
     messages::{self, ErrorCondition, MonitorMask},
+    providers::SubscriberId,
 };
 
 pub struct PVBuilder<'a, T>
@@ -120,7 +121,7 @@ struct PV {
     /// client::receivers::Watcher; possible rework later.
     watcher: watch::Sender<Option<Dbr>>,
     /// Trigger channel, to notify the server there is a new broadcast available
-    triggers: HashMap<u64, mpsc::Sender<String>>,
+    triggers: HashMap<SubscriberId, mpsc::Sender<String>>,
     /// The EPICS record type, for CLASS_NAME responses
     epics_record_type: Option<String>,
     /// Whether this PV can be written via EPICS
@@ -526,26 +527,26 @@ impl Provider for IntercomProvider {
     fn monitor_value(
         &mut self,
         pv_name: &str,
-        unique_subscriber_id: u64,
         _data_type: DbrType,
         _data_count: usize,
         _mask: MonitorMask,
         trigger: mpsc::Sender<String>,
-    ) -> Result<broadcast::Receiver<Dbr>, ErrorCondition> {
+    ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
         let mut pvmap = self.pvs.lock().unwrap();
         let mut pv = pvmap
             .get_mut(self.normalize_pv_name(pv_name))
             .ok_or(ErrorCondition::UnavailInServ)?
             .lock()
             .unwrap();
-        pv.triggers.insert(unique_subscriber_id, trigger);
-        Ok(pv.sender.subscribe())
+        let subscriber = SubscriberId::new();
+        pv.triggers.insert(subscriber, trigger);
+        Ok((subscriber, pv.sender.subscribe()))
     }
 
     fn cancel_monitor_value(
         &mut self,
         pv_name: &str,
-        unique_subscriber_id: u64,
+        subscriber: SubscriberId,
         _data_type: DbrType,
         _data_count: usize,
     ) {
@@ -557,7 +558,7 @@ impl Provider for IntercomProvider {
             debug!("Got remove subscription for nonexistent subsription!");
             return;
         };
-        pv.triggers.remove(&unique_subscriber_id);
+        pv.triggers.remove(&subscriber);
     }
 }
 

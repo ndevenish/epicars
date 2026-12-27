@@ -13,7 +13,10 @@ use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpStream, UdpSocket},
     select,
-    sync::{broadcast, mpsc, oneshot},
+    sync::{
+        broadcast::{self, error::TryRecvError},
+        mpsc, oneshot,
+    },
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -26,7 +29,7 @@ use crate::{
         ErrorCondition, EventAddResponse, Message, MessageError, MonitorMask, ReadNotify,
         ReadNotifyResponse, WriteNotify, parse_search_packet,
     },
-    providers::Provider,
+    providers::{Provider, SubscriberId},
     utils::{
         get_default_beacon_period, get_default_beacon_port, get_default_server_port,
         new_reusable_udp_socket,
@@ -440,6 +443,8 @@ struct PVSubscription {
     data_count: usize,
     subscription_id: u32,
     mask: MonitorMask,
+    /// The provider's handle on this subscription, to hand back when cancelling
+    subscriber: SubscriberId,
     receiver: broadcast::Receiver<Dbr>,
 }
 
@@ -501,7 +506,7 @@ impl<L: Provider> Circuit<L> {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 pv_name = monitor_updates.recv() => match pv_name {
-                    Some(pv_name) => match circuit.handle_monitor_update(&pv_name).await {
+                    Some(pv_name) => match circuit.handle_monitor_update(&pv_name) {
                         Ok(messages) => {
                             for msg in messages {
                                 debug!("{id}: Writing subscription update: {msg:?}");
@@ -582,53 +587,50 @@ impl<L: Provider> Circuit<L> {
             .send(ServerEvent::CircuitClose { id });
     }
 
-    async fn handle_monitor_update(&mut self, pv_name: &str) -> Result<Vec<Message>, MessageError> {
-        let Some(c) = self.channels.values_mut().find(|v| v.name == pv_name) else {
+    fn handle_monitor_update(&mut self, pv_name: &str) -> Result<Vec<Message>, MessageError> {
+        let id = self.id;
+        let mut response = Vec::new();
+        let mut found = false;
+        for c in self.channels.values_mut().filter(|v| v.name == pv_name) {
+            found = true;
+            debug!(
+                "{id}: {}: Got update notification for PV {}",
+                c.server_id, c.name
+            );
+            for subscription in c.subscriptions.iter_mut() {
+                // Every subscription sends its own trigger, so an earlier one may already
+                // have emptied this receiver. Only take what is queued: waiting here would
+                // stop the circuit from servicing anything else.
+                for _ in 0..subscription.receiver.len() {
+                    let dbr = match subscription.receiver.try_recv() {
+                        Ok(v) => v,
+                        Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                        Err(TryRecvError::Lagged(n)) => {
+                            warn!("Dropped {n} update messages on monitor channel {pv_name}");
+                            continue;
+                        }
+                    };
+                    debug!("Circuit got update notification: {dbr:?}");
+                    let (item_count, data) = dbr
+                        .convert_to(subscription.data_type)
+                        .unwrap()
+                        .to_bytes(NonZeroUsize::new(subscription.data_count));
+                    response.push(Message::EventAddResponse(EventAddResponse {
+                        data_type: subscription.data_type,
+                        data_count: item_count as u32,
+                        subscription_id: subscription.subscription_id,
+                        status_code: ErrorCondition::Normal,
+                        data,
+                    }));
+                }
+            }
+        }
+        if !found {
             error!(
                 "Could not find pv named {pv_name} in channels: {:?}",
                 self.channels
             );
             return Err(MessageError::ErrorResponse(ErrorCondition::Internal));
-        };
-        debug!(
-            "{}: {}: Got update notification for PV {}",
-            self.id, c.server_id, c.name
-        );
-        if c.subscriptions.is_empty() {
-            // This was probably sent before closing
-            trace!("Got monitor update for closed subscription!!");
-            return Ok(Vec::new());
-        };
-        let mut response = Vec::new();
-        // Multiple subscriptions, all should have an update?
-        // This might have a race condition if only some were pushed to?
-        for subscription in c.subscriptions.iter_mut() {
-            let dbr = match subscription.receiver.recv().await {
-                Ok(v) => v,
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(MessageError::Unknown(
-                        "Receiver channel is closed".to_string(),
-                    ));
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("Dropped {n} update messages on monitor channel {pv_name}");
-                    return Err(MessageError::Unknown(format!(
-                        "Too many updates - dropped {n} messages"
-                    )));
-                }
-            };
-            debug!("Circuit got update notification: {dbr:?}");
-            let (item_count, data) = dbr
-                .convert_to(subscription.data_type)
-                .unwrap()
-                .to_bytes(NonZeroUsize::new(subscription.data_count));
-            response.push(Message::EventAddResponse(EventAddResponse {
-                data_type: subscription.data_type,
-                data_count: item_count as u32,
-                subscription_id: subscription.subscription_id,
-                status_code: ErrorCondition::Normal,
-                data,
-            }));
         }
 
         Ok(response)
@@ -642,11 +644,10 @@ impl<L: Provider> Circuit<L> {
                 debug!("{id}: {}: Got {:?}", msg.server_id, msg);
                 let channel = &mut self.channels.get_mut(&msg.server_id).unwrap();
 
-                let receiver = self
+                let (subscriber, receiver) = self
                     .library
                     .monitor_value(
                         &channel.name,
-                        (self.id << 32) | channel.server_id as u64,
                         msg.data_type,
                         msg.data_count as usize,
                         msg.mask,
@@ -663,6 +664,7 @@ impl<L: Provider> Circuit<L> {
                     data_count: msg.data_count as usize,
                     mask: msg.mask,
                     subscription_id: msg.subscription_id,
+                    subscriber,
                     receiver,
                 });
                 // Send back an initial value\
@@ -677,17 +679,10 @@ impl<L: Provider> Circuit<L> {
             Message::EventCancel(msg) => {
                 debug!("{id}: {}: Got {:?}", msg.server_id, msg);
                 let channel = &mut self.channels.get_mut(&msg.server_id).unwrap();
-                self.library.cancel_monitor_value(
-                    &channel.name,
-                    (self.id << 32) | channel.server_id as u64,
-                    msg.data_type,
-                    msg.data_count as usize,
-                );
                 let _ = self.lifecycle_events.send(ServerEvent::Unsubscribe {
                     circuit_id: self.id,
                     channel_id: msg.server_id,
                 });
-                // channel.subscriptions = None;
                 // Find the subscription and remove it
                 match channel
                     .subscriptions
@@ -695,7 +690,13 @@ impl<L: Provider> Circuit<L> {
                     .position(|s| s.subscription_id == msg.subscription_id)
                 {
                     Some(po) => {
-                        channel.subscriptions.swap_remove(po);
+                        let subscription = channel.subscriptions.swap_remove(po);
+                        self.library.cancel_monitor_value(
+                            &channel.name,
+                            subscription.subscriber,
+                            msg.data_type,
+                            msg.data_count as usize,
+                        );
                     }
                     None => debug!(
                         "Could not find matching subscription to remove: {}",
@@ -967,10 +968,15 @@ mod tests {
     use crate::{
         Provider, ServerBuilder,
         dbr::{Dbr, DbrType},
-        messages::{ClientMessage, ErrorCondition, EventAdd, EventCancel, MonitorMask},
+        messages::{
+            ClientMessage, ErrorCondition, EventAdd, EventCancel, Message, MessageError,
+            MonitorMask,
+        },
         providers::IntercomProvider,
         utils::test::{bare_test_client, test_server},
     };
+
+    type ClientItem = Result<ClientMessage, MessageError>;
 
     #[derive(Default, Clone, Debug)]
     struct BlankProvider {}
@@ -1055,5 +1061,72 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_millis(100)) => (),
             m = client.next() => panic!("Got response: {m:?} after cancelling sub"),
         }
+    }
+
+    /// Several subscriptions to one PV, over one or two channels of a single circuit
+    #[tokio::test]
+    async fn test_multiple_subscriptions_on_one_circuit() {
+        let mut provider = IntercomProvider::new();
+        let pv = provider.add_pv("TEST", 42i16).unwrap();
+        let server = test_server(provider).await;
+        let mut client = bare_test_client(server.connection_port()).await;
+        client.do_handshake().await.unwrap();
+        let first = client.create_channel("TEST", 0).await;
+        let second = client.create_channel("TEST", 1).await;
+        let data_type: DbrType = "DBR_INT".parse().unwrap();
+
+        async fn next(client: &mut (impl StreamExt<Item = ClientItem> + Unpin)) -> ClientMessage {
+            tokio::time::timeout(Duration::from_secs(2), client.next())
+                .await
+                .expect("Timed out waiting for the server")
+                .unwrap()
+                .unwrap()
+        }
+        async fn updated(client: &mut (impl StreamExt<Item = ClientItem> + Unpin)) -> u32 {
+            match next(client).await {
+                ClientMessage::EventAddResponse(r) => r.subscription_id,
+                m => panic!("Expected a subscription update, got: {m:?}"),
+            }
+        }
+
+        for (server_id, subscription_id) in [(first, 0), (first, 1), (second, 2)] {
+            let add = EventAdd {
+                data_type,
+                data_count: 1,
+                server_id,
+                subscription_id,
+                mask: MonitorMask::default(),
+            };
+            client.send(add.into()).await.unwrap();
+            assert_eq!(updated(&mut client).await, subscription_id);
+        }
+
+        // Everybody gets exactly one update, and the circuit still answers afterwards
+        pv.store(1);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(updated(&mut client).await);
+        }
+        ids.sort();
+        assert_eq!(ids, [0, 1, 2]);
+        client.send(Message::Echo).await.unwrap();
+        assert!(matches!(next(&mut client).await, ClientMessage::Echo));
+
+        // Cancelling one leaves the others subscribed
+        let cancel = EventCancel {
+            data_type,
+            data_count: 1,
+            server_id: first,
+            subscription_id: 0,
+        };
+        client.send(cancel.into()).await.unwrap();
+        assert!(matches!(
+            next(&mut client).await,
+            ClientMessage::EventCancelResponse(_)
+        ));
+        pv.store(2);
+        let mut ids = [updated(&mut client).await, updated(&mut client).await];
+        ids.sort();
+        assert_eq!(ids, [1, 2]);
     }
 }
