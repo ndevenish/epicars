@@ -462,7 +462,7 @@ impl Message {
             19 => Self::WriteNotifyResponse(message.try_into()?),
             22 => Self::AccessRights(message.try_into()?),
             23 => Self::Echo,
-            21 => Self::CreateChannelFailure(message.try_into()?),
+            26 => Self::CreateChannelFailure(message.try_into()?),
             27 => Self::ServerDisconnect(message.try_into()?),
             unknown => Err(MessageError::UnknownCommandId(unknown))?,
         })
@@ -638,7 +638,7 @@ impl TryFrom<RawMessage> for ClientMessage {
             19 => Self::WriteNotifyResponse(value.try_into()?),
             22 => Self::AccessRights(value.try_into()?),
             23 => Self::Echo,
-            21 => Self::CreateChannelFailure(value.try_into()?),
+            26 => Self::CreateChannelFailure(value.try_into()?),
             27 => Self::ServerDisconnect(value.try_into()?),
             unknown => Err(MessageError::UnknownCommandId(unknown))?,
         })
@@ -2424,5 +2424,21 @@ mod tests {
             0x6f, 0x6d, 0x65, 0x0, 0x0, 0x0, 0x0,
         ];
         parse_search_packet(&raw).unwrap();
+    }
+
+    /// Everything a server can send must be recognised by its real command ID
+    #[test]
+    fn parse_create_channel_failure() {
+        let bytes = CreateChannelFailure { client_id: 7 }.as_bytes();
+        assert_eq!(bytes[..2], [0, 26]);
+        let messages = ClientMessage::parse_many(&bytes).unwrap();
+        assert!(matches!(
+            messages[..],
+            [ClientMessage::CreateChannelFailure(CreateChannelFailure {
+                client_id: 7
+            })]
+        ));
+        let messages = Message::parse_many_client_messages(&bytes).unwrap();
+        assert!(matches!(messages[..], [Message::CreateChannelFailure(_)]));
     }
 }

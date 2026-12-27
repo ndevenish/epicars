@@ -59,7 +59,7 @@ cargo check -p epicars-core --target thumbv8m.main-none-eabihf
 
 Branch `connection-state`. The bugs come first because each one makes the state wrong.
 
-- [ ] **1.1 Parse command 26 as `CreateChannelFailure`.** `messages.rs:465` and `:641` match
+- [x] **1.1 Parse command 26 as `CreateChannelFailure`.** `messages.rs:465` and `:641` match
   21, which is `HOST_NAME`; the struct itself already uses 26.
   *Done when* the message round-trips through both parsers.
 
