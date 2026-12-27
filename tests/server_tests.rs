@@ -84,3 +84,22 @@ async fn test_read_written_strings() {
     client.put("TEST", "Atest").await.unwrap();
     assert_eq!(pv.load(), "Atest");
 }
+
+/// Anything over 64 kB needs a different message header
+#[tokio::test]
+async fn test_large_array() {
+    let values: Vec<i32> = (0..100_000).collect();
+    let mut provider = IntercomProvider::new();
+    let pv = provider.add_pv("LARGE", values.clone()).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    let timeout = Duration::from_secs(5);
+
+    let get = client.get::<Vec<i32>>("LARGE");
+    let got = tokio::time::timeout(timeout, get).await.unwrap().unwrap();
+    assert!(got == values, "read back a different array");
+
+    let reversed: Vec<i32> = values.into_iter().rev().collect();
+    let put = client.put("LARGE", reversed.clone());
+    tokio::time::timeout(timeout, put).await.unwrap().unwrap();
+    assert!(pv.load() == reversed, "wrote a different array");
+}

@@ -34,7 +34,7 @@ use tokio_util::{
     bytes::{Buf, BytesMut},
     codec::{Decoder, Encoder},
 };
-use tracing::trace;
+use tracing::{trace, warn};
 
 use crate::dbr::{Dbr, DbrBasicType, DbrType};
 use bitflags::bitflags;
@@ -82,58 +82,11 @@ impl Decoder for RawMessageDecoder {
     type Error = std::io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < 4 {
+        // Not enough data for a whole header is the only way that parsing one can fail
+        let Ok((rest, header)) = MessageHeader::parse(src) else {
             return Ok(None);
-        }
-        let (_, (command, payload_size)) = (be_u16::<&[u8], nom::error::Error<&[u8]>>, be_u16)
-            .parse_complete(&src[..4])
-            .unwrap();
-        let header_len = if payload_size == 0xFFFF {
-            32usize
-        } else {
-            16usize
         };
-        if src.len() < header_len {
-            return Ok(None);
-        }
-
-        let header = if header_len == 16 {
-            let (_, (field_1, field_2, field_3, field_4)) = (
-                be_u16::<&[u8], nom::error::Error<&[u8]>>,
-                be_u16,
-                be_u32,
-                be_u32,
-            )
-                .parse_complete(&src[4..16])
-                .unwrap();
-            MessageHeader {
-                command,
-                payload_size: payload_size as u32,
-                field_1_data_type: field_1,
-                field_2_data_count: field_2 as u32,
-                field_3_parameter_1: field_3,
-                field_4_parameter_2: field_4,
-            }
-        } else {
-            let (_, (field_1, _, field_3, field_4, payload_size, field_2)) = (
-                be_u16::<&[u8], nom::error::Error<&[u8]>>,
-                take(2usize),
-                be_u32,
-                be_u32,
-                be_u32,
-                be_u32,
-            )
-                .parse_complete(&src[4..32])
-                .unwrap();
-            MessageHeader {
-                command,
-                payload_size,
-                field_1_data_type: field_1,
-                field_2_data_count: field_2,
-                field_3_parameter_1: field_3,
-                field_4_parameter_2: field_4,
-            }
-        };
+        let header_len = src.len() - rest.len();
         // Now we have the full header, we know how long the payload is
         let full_message_length = header_len + (header.payload_size as usize);
         src.reserve(full_message_length);
@@ -157,49 +110,23 @@ impl Decoder for RawMessageDecoder {
 
 impl RawMessage {
     async fn read<T: AsyncRead + Unpin>(source: &mut T) -> Result<RawMessage, MessageError> {
-        let mut data = vec![0u8; 16];
-        source.read_exact(data.as_mut_slice()).await?;
-        let (input, (command, payload_size, field_1)) = (
-            be_u16::<&[u8], nom::error::Error<&[u8]>>,
-            be_u16,
-            be_u16::<&[u8], nom::error::Error<&[u8]>>,
-        )
-            .parse(data.as_slice())?;
-
-        // Handle packets that could be large
-        if payload_size == 0xFFFF {
-            let (_, (_, field_3, field_4, payload_size, field_2)) = (
-                take::<usize, &[u8], nom::error::Error<&[u8]>>(2usize),
-                be_u32,
-                be_u32,
-                be_u32,
-                be_u32,
-            )
-                .parse(input)?;
-            let mut payload = vec![0u8; payload_size as usize];
-            source.read_exact(&mut payload).await?;
-            Ok(RawMessage {
-                command,
-                field_1_data_type: field_1,
-                field_2_data_count: field_2,
-                field_3_parameter_1: field_3,
-                field_4_parameter_2: field_4,
-                payload,
-            })
-        } else {
-            let (_, (field_2, field_3, field_4)) =
-                (be_u16::<&[u8], nom::error::Error<&[u8]>>, be_u32, be_u32).parse(input)?;
-            let mut payload = vec![0u8; payload_size as usize];
-            source.read_exact(&mut payload).await?;
-            Ok(RawMessage {
-                command,
-                field_1_data_type: field_1,
-                field_2_data_count: field_2 as u32,
-                field_3_parameter_1: field_3,
-                field_4_parameter_2: field_4,
-                payload,
-            })
+        let mut data = vec![0u8; HEADER_SIZE];
+        source.read_exact(&mut data).await?;
+        if data[2..4] == EXTENDED_MARKER.to_be_bytes() {
+            data.resize(EXTENDED_HEADER_SIZE, 0);
+            source.read_exact(&mut data[HEADER_SIZE..]).await?;
         }
+        let (_, header) = MessageHeader::parse(&data)?;
+        let mut payload = vec![0u8; header.payload_size as usize];
+        source.read_exact(&mut payload).await?;
+        Ok(RawMessage {
+            command: header.command,
+            field_1_data_type: header.field_1_data_type,
+            field_2_data_count: header.field_2_data_count,
+            field_3_parameter_1: header.field_3_parameter_1,
+            field_4_parameter_2: header.field_4_parameter_2,
+            payload,
+        })
     }
     fn payload_as_string(&self) -> String {
         let input = self.payload.as_slice();
@@ -255,6 +182,12 @@ impl CAMessage for RawMessage {
     }
 }
 
+const HEADER_SIZE: usize = 16;
+/// Size of the header used when the payload size or data count do not fit in 16 bits
+const EXTENDED_HEADER_SIZE: usize = 24;
+/// Sent in place of the payload size, to say that this is an extended header
+const EXTENDED_MARKER: u16 = 0xFFFF;
+
 /// Represent/parse just the header of a message, without trying to read the payload.
 #[derive(Debug)]
 pub struct MessageHeader {
@@ -269,9 +202,9 @@ pub struct MessageHeader {
 impl MessageHeader {
     pub fn header_size(&self) -> usize {
         if self.payload_size < 0xFFFF && self.field_2_data_count <= 0xFFFF {
-            16
+            HEADER_SIZE
         } else {
-            32
+            EXTENDED_HEADER_SIZE
         }
     }
 
@@ -285,7 +218,7 @@ impl MessageHeader {
         let (input, field_1) = be_u16(input)?;
 
         // Handle packets that could be large
-        if payload_size == 0xFFFF {
+        if payload_size == EXTENDED_MARKER {
             let (input, _) = take(2usize)(input)?;
             let (input, field_3) = be_u32(input)?;
             let (input, field_4) = be_u32(input)?;
@@ -352,9 +285,9 @@ impl CAMessage for MessageHeader {
             writer.write_all(&self.field_3_parameter_1.to_be_bytes())?;
             writer.write_all(&self.field_4_parameter_2.to_be_bytes())?;
         } else {
-            writer.write_all(&0xFFFFu32.to_be_bytes())?;
+            writer.write_all(&EXTENDED_MARKER.to_be_bytes())?;
             writer.write_all(&self.field_1_data_type.to_be_bytes())?;
-            writer.write_all(&[0x0000])?;
+            writer.write_all(&0u16.to_be_bytes())?;
             writer.write_all(&self.field_3_parameter_1.to_be_bytes())?;
             writer.write_all(&self.field_4_parameter_2.to_be_bytes())?;
             writer.write_all(&payload_size.to_be_bytes())?;
@@ -650,10 +583,16 @@ impl Decoder for ClientMessage {
     type Error = MessageError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        let Some(message) = RawMessageDecoder {}.decode(src).unwrap() else {
-            return Ok(None);
-        };
-        Ok(Some(message.try_into()?))
+        // An error here would end the stream, but we know where a bad message ends and so
+        // can carry on with the next one.
+        while let Some(message) = RawMessageDecoder.decode(src)? {
+            let command = message.command;
+            match message.try_into() {
+                Ok(message) => return Ok(Some(message)),
+                Err(e) => warn!("Ignoring message with command {command} from server: {e}"),
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -2440,5 +2379,94 @@ mod tests {
         ));
         let messages = Message::parse_many_client_messages(&bytes).unwrap();
         assert!(matches!(messages[..], [Message::CreateChannelFailure(_)]));
+    }
+
+    /// A payload or data count too big for 16 bits needs the extended header
+    fn large_message() -> (RawMessage, Vec<u8>) {
+        let message = RawMessage {
+            command: 15,
+            field_1_data_type: 4,
+            field_2_data_count: 70_000,
+            field_3_parameter_1: 1,
+            field_4_parameter_2: 2,
+            payload: (0..70_000u32).map(|i| i as u8).collect(),
+        };
+        let bytes = message.as_bytes();
+        (message, bytes)
+    }
+
+    fn assert_same(got: &RawMessage, want: &RawMessage) {
+        let fields = |m: &RawMessage| {
+            (
+                m.command,
+                m.field_1_data_type,
+                m.field_2_data_count,
+                m.field_3_parameter_1,
+                m.field_4_parameter_2,
+            )
+        };
+        assert_eq!(fields(got), fields(want));
+        assert!(got.payload == want.payload, "payloads differ");
+    }
+
+    #[test]
+    fn extended_header_layout() {
+        let (message, bytes) = large_message();
+        let header = [
+            0, 15, 0xFF, 0xFF, 0, 4, 0, 0, // Command, marker, data type, zero
+            0, 0, 0, 1, 0, 0, 0, 2, // Parameters
+            0, 1, 0x11, 0x70, 0, 1, 0x11, 0x70, // Payload size, data count
+        ];
+        assert_eq!(bytes[..24], header);
+        assert_eq!(bytes.len(), 24 + 70_000);
+        assert_eq!(MessageHeader::from(&message).header_size(), 24);
+        assert_same(&RawMessage::parse(&bytes).unwrap().1, &message);
+    }
+
+    /// Large messages, and whatever follows them, survive every way of reading
+    #[tokio::test]
+    async fn read_large_messages() {
+        let (message, mut bytes) = large_message();
+        bytes.extend(Message::Echo.as_bytes());
+
+        let mut source = bytes.as_slice();
+        assert_same(&RawMessage::read(&mut source).await.unwrap(), &message);
+        assert_eq!(RawMessage::read(&mut source).await.unwrap().command, 23);
+
+        // Arriving a piece at a time, as from a socket
+        let mut buffer = BytesMut::new();
+        let mut decoded = Vec::new();
+        for chunk in bytes.chunks(1000) {
+            buffer.extend_from_slice(chunk);
+            while let Some(message) = RawMessageDecoder.decode(&mut buffer).unwrap() {
+                decoded.push(message);
+            }
+        }
+        assert_eq!(decoded.len(), 2);
+        assert_same(&decoded[0], &message);
+        assert_eq!(decoded[1].command, 23);
+    }
+
+    /// We know where a bad message ends, so it should not stop us reading more
+    #[test]
+    fn decoder_skips_bad_messages() {
+        let unknown = RawMessage {
+            command: 999,
+            payload: vec![1; 8],
+            ..Default::default()
+        };
+        // Valid command, but this is not one of the access rights
+        let invalid = RawMessage {
+            command: 22,
+            field_4_parameter_2: 77,
+            ..Default::default()
+        };
+        let mut buffer = BytesMut::new();
+        buffer.extend(unknown.as_bytes());
+        buffer.extend(invalid.as_bytes());
+        buffer.extend(Message::Echo.as_bytes());
+        let message = ClientMessage::default().decode(&mut buffer).unwrap();
+        assert!(matches!(message, Some(ClientMessage::Echo)));
+        assert!(buffer.is_empty());
     }
 }
