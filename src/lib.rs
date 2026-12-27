@@ -58,6 +58,9 @@
 //! }
 //! ```
 //!
+//! Subscriptions reconnect by themselves. To find out whether the value that you have is
+//! still being kept up to date, see [`client::ConnectionWatcher`].
+//!
 //! ## Example Server
 //!
 //! Here is an example of exposing a basic single [i32] via the

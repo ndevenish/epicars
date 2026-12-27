@@ -146,7 +146,7 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   *Done when* a proxy that stops forwarding produces `Unresponsive` then `Disconnected`, an
   idle healthy circuit produces neither, and a proxy that resumes returns to `Connected`.
 
-- [ ] **1.9 Document it.** Show the state in `examples/camonitor.rs`. Correct the
+- [x] **1.9 Document it.** Show the state in `examples/camonitor.rs`. Correct the
   `Client::subscribe` docs, which promise a `None` message on disconnect that is never sent.
 
 ## Step 2: merge the PVA work so far

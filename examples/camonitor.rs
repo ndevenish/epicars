@@ -35,8 +35,21 @@ async fn main() {
 
     let client = Client::new().await.unwrap();
     let mut monitor = client.subscribe::<DbrValue>(&opts.name);
+    let mut connection = monitor.connection();
 
-    while let Ok(reply) = monitor.recv().await {
+    loop {
+        let reply = tokio::select! {
+            // Show anything that arrived before losing the connection first
+            biased;
+            reply = monitor.recv() => match reply {
+                Ok(reply) => reply,
+                Err(_) => break,
+            },
+            Ok(state) = connection.changed() => {
+                println!("{} *** {state:?}", opts.name);
+                continue;
+            }
+        };
         let display = match reply {
             DbrValue::String(s) => s.join(" "),
             DbrValue::Int(v) => v
