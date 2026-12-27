@@ -148,6 +148,15 @@ Branch `connection-state`. The bugs come first because each one makes the state 
 
 - [x] **1.9 Document it.** Show the state in `examples/camonitor.rs`. Correct the
   `Client::subscribe` docs, which promise a `None` message on disconnect that is never sent.
+- [x] **1.10 Remove the other ways to get stuck.** Found by checking after the rest was done:
+  - Searches were sent as one packet, and failing to send it ended all searching for good.
+    Losing a server with a few hundred PVs was enough. Split them up, and survive errors.
+  - The addresses to search were only looked up at startup. Refresh them.
+  - Text that is not UTF-8, or an array of enums, panicked and closed the circuit every time.
+  - `CA_PROTO_ERROR` was ignored, and so were requests on a channel that the server closed.
+    Both left the caller waiting.
+  - Still to do: use beacons to search again as soon as a server returns, instead of waiting
+    for the next retry, and add a time limit for each request.
 
 ## Step 2: merge the PVA work so far
 

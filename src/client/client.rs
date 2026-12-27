@@ -476,9 +476,9 @@ struct CircuitInternal {
     channels: HashMap<ChannelId, Channel>,
     channel_lookup: HashMap<String, ChannelId>,
     /// Watchers waiting for specific reads
-    pending_reads: HashMap<u32, (Instant, oneshot::Sender<Result<Dbr, ClientError>>)>,
+    pending_reads: HashMap<u32, (ChannelId, oneshot::Sender<Result<Dbr, ClientError>>)>,
     /// Watchers waiting for write notifications
-    pending_writes: HashMap<u32, (Instant, oneshot::Sender<Result<(), ClientError>>)>,
+    pending_writes: HashMap<u32, (ChannelId, oneshot::Sender<Result<(), ClientError>>)>,
     /// Active subscriptions to updates
     monitors: HashMap<Ioid, Monitor>,
     /// For sending messages back to the client
@@ -630,7 +630,7 @@ impl CircuitInternal {
                     "Sending read request {ioid} for channel {cid} ({})",
                     channel.name
                 );
-                self.pending_reads.insert(ioid, (Instant::now(), reply));
+                self.pending_reads.insert(ioid, (cid, reply));
                 vec![
                     messages::ReadNotify {
                         data_type: DbrType {
@@ -662,7 +662,7 @@ impl CircuitInternal {
                 );
                 let (_, data) = value.to_bytes(None);
                 if notify {
-                    self.pending_writes.insert(ioid, (Instant::now(), reply));
+                    self.pending_writes.insert(ioid, (cid, reply));
                     vec![
                         messages::WriteNotify {
                             data_type: DbrType {
@@ -816,6 +816,19 @@ impl CircuitInternal {
                 for ioid in channel.subscribers {
                     self.end_subscription(ioid, SubscriptionEnd::Lost);
                 }
+                // Nothing is going to answer these any more
+                for (_, (_, reply)) in self
+                    .pending_reads
+                    .extract_if(|_, (cid, _)| *cid == msg.client_id)
+                {
+                    let _ = reply.send(Err(ClientError::ChannelClosed));
+                }
+                for (_, (_, reply)) in self
+                    .pending_writes
+                    .extract_if(|_, (cid, _)| *cid == msg.client_id)
+                {
+                    let _ = reply.send(Err(ClientError::ChannelClosed));
+                }
                 Vec::new()
             }
             ClientMessage::ReadNotifyResponse(msg) => {
@@ -900,6 +913,10 @@ impl CircuitInternal {
                 }
                 Vec::new()
             }
+            ClientMessage::ECAError(msg) => {
+                self.handle_error(msg);
+                Vec::new()
+            }
             ClientMessage::EventCancelResponse(_) => {
                 trace!("Got confirmation of EventCancel from server");
                 Vec::new()
@@ -908,6 +925,37 @@ impl CircuitInternal {
                 debug!("Got unhandled message from server: {msg:?}");
                 Vec::new()
             }
+        }
+    }
+
+    /// The server sent an error message in place of the normal reply to a request
+    fn handle_error(&mut self, error: messages::ECAError) {
+        let request = &error.original_request;
+        warn!(
+            "Server {} sent an error in response to command {}: {} ({})",
+            self.address, request.command, error.condition, error.error_message
+        );
+        let result = ClientError::ServerError(error.condition);
+        match request.command {
+            1 => self.end_subscription(request.field_4_parameter_2, SubscriptionEnd::Refused),
+            15 => {
+                if let Some((_, reply)) = self.pending_reads.remove(&request.field_4_parameter_2) {
+                    let _ = reply.send(Err(result));
+                }
+            }
+            18 => {
+                if let Some(channel) = self.remove_channel(request.field_3_parameter_1) {
+                    for sender in channel.pending_open {
+                        let _ = sender.send(Err(ClientError::ChannelCreateFailed));
+                    }
+                }
+            }
+            19 => {
+                if let Some((_, reply)) = self.pending_writes.remove(&request.field_4_parameter_2) {
+                    let _ = reply.send(Err(result));
+                }
+            }
+            _ => (),
         }
     }
 
@@ -1821,6 +1869,8 @@ pub enum ClientError {
     ChannelCreateFailed,
     #[error("PV is read-only")]
     ChannelReadOnly,
+    #[error("The server responded with an error: {0}")]
+    ServerError(ErrorCondition),
     #[error["Write to PV failed, code: {0}"]]
     WriteFailed(u32),
 }

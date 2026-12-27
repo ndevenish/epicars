@@ -6,6 +6,7 @@ use std::{
     future,
     net::SocketAddr,
     pin::Pin,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -29,10 +30,37 @@ fn wrapping_add<T: WrappingAdd + FromPrimitive + Copy>(value: &mut T) -> T {
     id
 }
 
+/// The most data to put in one packet. This is what epics-base uses, and is small enough not
+/// to get fragmented.
+const MAX_PACKET_SIZE: usize = 1024;
+
+/// How often to check whether the network interfaces have changed
+const ADDRESS_REFRESH_PERIOD: Duration = Duration::from_secs(15);
+
+type AddressSource = fn() -> Vec<SocketAddr>;
+
+/// Split messages up into packets, each starting with the version message that they need
+fn into_packets(messages: impl IntoIterator<Item = Message>) -> Vec<Vec<u8>> {
+    let version = messages::Version::default().as_bytes();
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    for message in messages {
+        let message = message.as_bytes();
+        match packets.last_mut() {
+            Some(packet) if packet.len() + message.len() <= MAX_PACKET_SIZE => {
+                packet.extend(message)
+            }
+            _ => packets.push([version.clone(), message].concat()),
+        }
+    }
+    packets
+}
+
 pub struct SearcherBuilder {
     search_port: u16,
     stop_token: CancellationToken,
     broadcast_addresses: Option<Vec<SocketAddr>>,
+    /// Where to get addresses from, and how often, if they are not given explicitly
+    address_source: (AddressSource, Duration),
     timeout: Option<Duration>,
     /// The socket that is UDP bound to receive replies
     bind_address: SocketAddr,
@@ -46,6 +74,10 @@ impl Default for SearcherBuilder {
             search_port: get_default_server_port(),
             stop_token: CancellationToken::new(),
             broadcast_addresses: None,
+            address_source: (
+                || get_target_broadcast_ips(get_default_server_port()),
+                ADDRESS_REFRESH_PERIOD,
+            ),
             timeout: Some(Duration::from_secs(1)),
             bind_address: "0.0.0.0:0".parse().unwrap(),
             report_to: None,
@@ -58,13 +90,26 @@ impl SearcherBuilder {
     }
     pub async fn start(self) -> Result<Searcher, io::Error> {
         let (send, request_recv) = mpsc::unbounded_channel();
+        let (source, refresh_period) = self.address_source;
+        let refresh = self.broadcast_addresses.is_none();
+        let addresses = self.broadcast_addresses.unwrap_or_else(source);
+        let broadcast_addresses = Arc::new(Mutex::new(addresses));
+        if refresh {
+            tokio::spawn(
+                self.stop_token
+                    .clone()
+                    .run_until_cancelled_owned(refresh_addresses(
+                        broadcast_addresses.clone(),
+                        source,
+                        refresh_period,
+                    )),
+            );
+        }
         let mut searcher = Searcher {
             timeout: self.timeout,
             pending_requests: send,
             stop_token: self.stop_token,
-            broadcast_addresses: self
-                .broadcast_addresses
-                .unwrap_or_else(|| get_target_broadcast_ips(get_default_server_port())),
+            broadcast_addresses,
             bind_address: self.bind_address,
         };
         searcher
@@ -100,6 +145,26 @@ impl SearcherBuilder {
     }
 }
 
+/// Keep up with changes to the network, including it not being there when we started
+async fn refresh_addresses(
+    addresses: Arc<Mutex<Vec<SocketAddr>>>,
+    source: AddressSource,
+    period: Duration,
+) {
+    loop {
+        tokio::time::sleep(period).await;
+        // Can include looking up host names
+        let Ok(new) = tokio::task::spawn_blocking(source).await else {
+            continue;
+        };
+        let mut addresses = addresses.lock().unwrap();
+        if *addresses != new {
+            debug!("Search addresses changed to {new:?}");
+            *addresses = new;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SearchRequest {
     /// The PV being searched for
@@ -116,7 +181,7 @@ pub struct Searcher {
     /// Submit requests to search for new PVs
     pending_requests: mpsc::UnboundedSender<SearchRequest>,
     /// Interfaces to broadcast onto
-    broadcast_addresses: Vec<SocketAddr>,
+    broadcast_addresses: Arc<Mutex<Vec<SocketAddr>>>,
     stop_token: CancellationToken,
     bind_address: SocketAddr,
 }
@@ -162,14 +227,9 @@ impl Searcher {
                             error!("Error waiting for search responses: {e}");
                         },
                     },
-                    _ = state.next_attempt() => if let Some(buf) = state.handle_retries_and_timeouts() {
-                        for addr in &state.broadcast_addresses {
-                            trace!("Sending retry to: {addr}");
-                            send_socket
-                                .send_to::<SocketAddr>(&buf, *addr)
-                                .await
-                                .expect("Socket sending failed");
-                        }
+                    _ = state.next_attempt() => {
+                        let messages = state.handle_retries_and_timeouts();
+                        state.send(&send_socket, messages).await;
                     },
                 };
             }
@@ -284,7 +344,7 @@ impl Default for SearchAttempt {
 #[derive(Default)]
 struct SearcherInternal {
     /// Interfaces to broadcast onto
-    broadcast_addresses: Vec<SocketAddr>,
+    broadcast_addresses: Arc<Mutex<Vec<SocketAddr>>>,
     /// Search IDs of outstanding requests to the PV name
     in_flight: HashMap<u32, String>,
     /// Data about all the PVs we are searching for
@@ -323,7 +383,7 @@ impl SearcherInternal {
         // We have received messages on the buffer
         debug_assert!(!requests.is_empty());
 
-        let mut messages = vec![Message::Version(messages::Version::default())];
+        let mut messages = Vec::new();
         for request in requests {
             // Get or create an entry in our per-PV map to keep track of everything
             let info = self
@@ -351,15 +411,22 @@ impl SearcherInternal {
             debug!("Sending search for {}", request.name);
         }
 
-        // Build a single search packet for all of these
-        let buffer: Vec<_> = messages.into_iter().flat_map(|m| m.as_bytes()).collect();
-        // Send it to all of our broadcast IPs
-        for addr in &self.broadcast_addresses {
-            trace!("Sending search packet to: {addr}");
-            socket
-                .send_to::<SocketAddr>(&buffer, *addr)
-                .await
-                .expect("Socket sending failed");
+        self.send(socket, messages).await;
+    }
+
+    /// Send search messages to all of our broadcast IPs
+    async fn send(&self, socket: &UdpSocket, messages: Vec<Message>) {
+        let packets = into_packets(messages);
+        let addresses = self.broadcast_addresses.lock().unwrap().clone();
+        for addr in addresses {
+            trace!("Sending {} search packets to: {addr}", packets.len());
+            for packet in &packets {
+                // Searches get repeated, so will still work if this is only temporary
+                if let Err(e) = socket.send_to(packet, addr).await {
+                    warn!("Could not send search to {addr}: {e}");
+                    break;
+                }
+            }
         }
     }
 
@@ -408,7 +475,8 @@ impl SearcherInternal {
         }
     }
 
-    fn handle_retries_and_timeouts(&mut self) -> Option<Vec<u8>> {
+    /// Give up on expired searches, and return messages for any due to be repeated
+    fn handle_retries_and_timeouts(&mut self) -> Vec<Message> {
         let now = Instant::now();
 
         // discard any expired searches
@@ -440,8 +508,7 @@ impl SearcherInternal {
             Some(_) => true,
         });
 
-        let mut search_messages = self
-            .per_pv_info
+        self.per_pv_info
             .values_mut()
             .filter(|s| s.next_search_at < now)
             .map(|s| {
@@ -450,31 +517,26 @@ impl SearcherInternal {
                 debug!("Sending retry search {} for: {}", search_id, s.name);
                 Message::Search(s.new_search(search_id))
             })
-            .peekable();
-
-        if search_messages.peek().is_some() {
-            Some(
-                vec![Message::Version(messages::Version::default())]
-                    .into_iter()
-                    .chain(search_messages)
-                    .flat_map(|m| m.as_bytes())
-                    .collect(),
-            )
-        } else {
-            None
-        }
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod test {
-    use std::net::ToSocketAddrs;
+    use std::{
+        net::{SocketAddr, ToSocketAddrs},
+        sync::Mutex,
+        time::Duration,
+    };
 
     use tokio::net::UdpSocket;
 
     use crate::{
-        client::{SearcherBuilder, searcher::wrapping_add},
-        messages::{AsBytes, Message},
+        client::{
+            SearcherBuilder,
+            searcher::{MAX_PACKET_SIZE, into_packets, wrapping_add},
+        },
+        messages::{self, AsBytes, Message},
     };
 
     #[test]
@@ -522,5 +584,49 @@ mod test {
             .unwrap();
 
         subtask.await.unwrap();
+    }
+
+    #[test]
+    fn test_into_packets() {
+        let search = |i| {
+            Message::Search(messages::Search {
+                channel_name: format!("NAME:{i}"),
+                search_id: i,
+                ..Default::default()
+            })
+        };
+        assert!(into_packets([]).is_empty());
+        let mut ids = Vec::new();
+        for packet in into_packets((0..200).map(search)) {
+            assert!(packet.len() <= MAX_PACKET_SIZE);
+            let messages = Message::parse_many_server_messages(&packet).unwrap();
+            assert!(matches!(messages[0], Message::Version(_)));
+            ids.extend(messages[1..].iter().map(|m| match m {
+                Message::Search(search) => search.search_id,
+                m => panic!("unexpected {m:?}"),
+            }));
+        }
+        assert!(ids.into_iter().eq(0..200));
+    }
+
+    /// Starting before the network does must not mean never finding anything
+    #[tokio::test]
+    async fn test_addresses_are_refreshed() {
+        static ADDRESSES: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+        let mut builder = SearcherBuilder::new();
+        builder.address_source = (
+            || ADDRESSES.lock().unwrap().clone(),
+            Duration::from_millis(50),
+        );
+        let searcher = builder.start().await.unwrap();
+        searcher.queue_search_until_found("TEST".to_string());
+
+        let incoming = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        *ADDRESSES.lock().unwrap() = vec![incoming.local_addr().unwrap()];
+        let mut buffer = [0u8; MAX_PACKET_SIZE];
+        tokio::time::timeout(Duration::from_secs(5), incoming.recv_from(&mut buffer))
+            .await
+            .expect("never searched the new address")
+            .unwrap();
     }
 }

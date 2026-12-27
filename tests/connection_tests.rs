@@ -14,7 +14,7 @@ use epicars::{
         ConnectionState::{self, *},
         ConnectionWatcher,
     },
-    dbr::{Dbr, DbrType},
+    dbr::{Dbr, DbrCategory, DbrType, DbrValue},
     messages::{self, AsBytes, ErrorCondition, Message, parse_search_packet},
     providers::IntercomProvider,
     utils::connected_client_server,
@@ -422,4 +422,191 @@ async fn error_is_not_a_value() {
         let value = timeout(LIMIT, subscription.recv()).await.unwrap();
         assert_eq!(value.unwrap(), expected);
     }
+}
+
+/// Losing a server that has a lot of PVs means having to search for them all at once
+#[tokio::test]
+async fn many_subscriptions_survive_server_restart() {
+    let names: Vec<_> = (0..500).map(|i| format!("SOME:LONGER:NAME:{i}")).collect();
+    let provider = || {
+        let mut provider = IntercomProvider::new();
+        for name in &names {
+            provider.add_pv(name, 1i32).unwrap();
+        }
+        provider
+    };
+    let (client, server) = connected_client_server(provider()).await;
+    let search_port = server.search_port();
+    let watchers: Vec<_> = names.iter().map(|n| client.watch::<i32>(n)).collect();
+    for watcher in &watchers {
+        wait_for(&mut watcher.connection(), Connected).await;
+    }
+    server.stop().await.unwrap();
+    for watcher in &watchers {
+        wait_for(&mut watcher.connection(), Disconnected).await;
+    }
+    // Long enough to have to repeat the searches
+    sleep(Duration::from_millis(1500)).await;
+    let _server = start_server(provider(), search_port).await;
+    for watcher in &watchers {
+        wait_for(&mut watcher.connection(), Connected).await;
+    }
+}
+
+/// A request can be answered with a separate error message, instead of a reply to it
+#[tokio::test]
+async fn error_messages_fail_the_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let subscriptions = Arc::new(AtomicUsize::new(0));
+    let subscribed = subscriptions.clone();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        while let Ok(message) = Message::read_server_message(&mut stream).await {
+            let error =
+                |request| messages::ECAError::new(ErrorCondition::GetFail, 0, request).as_bytes();
+            let reply = match message {
+                Message::Version(v) => v.as_bytes(),
+                Message::CreateChannel(m) => messages::CreateChannelResponse {
+                    data_count: 1,
+                    data_type: epicars::dbr::DbrBasicType::Long,
+                    client_id: m.client_id,
+                    server_id: 5,
+                }
+                .as_bytes(),
+                // Works the second time
+                Message::EventAdd(m) => match subscribed.fetch_add(1, SeqCst) {
+                    0 => error(m.into()),
+                    _ => m.respond(&Dbr::Basic(3i32.into())).unwrap().as_bytes(),
+                },
+                m @ (Message::ReadNotify(_) | Message::WriteNotify(_)) => error(m),
+                _ => continue,
+            };
+            stream.write_all(&reply).await.unwrap();
+        }
+    });
+    let client = directed_client(Arc::new(AtomicU16::new(port))).await;
+    let get = timeout(LIMIT, client.get::<i32>("TEST")).await;
+    get.expect("get never finished").unwrap_err();
+    let put = timeout(LIMIT, client.put("TEST", 1i32)).await;
+    put.expect("put never finished").unwrap_err();
+    let watcher = client.watch::<i32>("TEST");
+    wait_for(&mut watcher.connection(), Connected).await;
+    assert_eq!(subscriptions.load(SeqCst), 2);
+}
+
+/// Text from an IOC is often not UTF-8. This must not break everything else on the circuit.
+#[tokio::test]
+async fn undecodable_values_do_not_break_the_circuit() {
+    use epicars::dbr::DbrBasicType;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let circuits = Arc::new(AtomicUsize::new(0));
+    let opened = circuits.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            opened.fetch_add(1, SeqCst);
+            tokio::spawn(async move {
+                let mut types = Vec::new();
+                while let Ok(message) = Message::read_server_message(&mut stream).await {
+                    let reply = match message {
+                        Message::Version(v) => v.as_bytes(),
+                        Message::CreateChannel(m) => {
+                            types.push(match m.channel_name.as_str() {
+                                "TEXT" | "FULL" => DbrBasicType::String,
+                                "ENUMS" => DbrBasicType::Enum,
+                                _ => DbrBasicType::Long,
+                            });
+                            let server_id = match m.channel_name.as_str() {
+                                "TEXT" => 1,
+                                "FULL" => 2,
+                                "ENUMS" => 3,
+                                _ => 4,
+                            };
+                            messages::CreateChannelResponse {
+                                data_count: 1,
+                                data_type: *types.last().unwrap(),
+                                client_id: m.client_id,
+                                server_id,
+                            }
+                            .as_bytes()
+                        }
+                        Message::EventAdd(m) => {
+                            let id = m.server_id;
+                            let (kind, count, data) = match id {
+                                1 => (DbrBasicType::String, 1, b"21 \xb0C\0\0\0".to_vec()),
+                                2 => (DbrBasicType::String, 1, vec![b'x'; 40]),
+                                3 => (DbrBasicType::Enum, 2, vec![0, 1, 0, 2, 0, 0, 0, 0]),
+                                _ => (DbrBasicType::Long, 1, vec![0, 0, 0, 5, 0, 0, 0, 0]),
+                            };
+                            messages::EventAddResponse {
+                                data_type: DbrType {
+                                    basic_type: kind,
+                                    category: DbrCategory::Basic,
+                                },
+                                data_count: count,
+                                subscription_id: m.subscription_id,
+                                status_code: ErrorCondition::Normal,
+                                data,
+                            }
+                            .as_bytes()
+                        }
+                        _ => continue,
+                    };
+                    if stream.write_all(&reply).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let client = directed_client(Arc::new(AtomicU16::new(port))).await;
+    let number = client.watch::<i32>("NUMBER");
+    wait_for(&mut number.connection(), Connected).await;
+    let _enums = client.watch::<DbrValue>("ENUMS");
+    let mut full = client.subscribe::<DbrValue>("FULL");
+    let mut text = client.subscribe::<DbrValue>("TEXT");
+    let value = timeout(LIMIT, text.recv()).await.expect("no text").unwrap();
+    assert_eq!(value, DbrValue::String(vec!["21 \u{fffd}C".to_string()]));
+    let value = timeout(LIMIT, full.recv()).await.expect("no text").unwrap();
+    assert_eq!(value, DbrValue::String(vec!["x".repeat(40)]));
+    assert!(number.is_connected());
+    assert_eq!(circuits.load(SeqCst), 1);
+}
+
+/// Requests on a channel that the server closes will never be answered
+#[tokio::test]
+async fn closing_a_channel_fails_its_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut client_id = 0;
+        while let Ok(message) = Message::read_server_message(&mut stream).await {
+            let reply = match message {
+                Message::Version(v) => v.as_bytes(),
+                Message::CreateChannel(m) => {
+                    client_id = m.client_id;
+                    messages::CreateChannelResponse {
+                        data_count: 1,
+                        data_type: epicars::dbr::DbrBasicType::Long,
+                        client_id,
+                        server_id: 5,
+                    }
+                    .as_bytes()
+                }
+                Message::ReadNotify(_) | Message::WriteNotify(_) => {
+                    messages::ServerDisconnect { client_id }.as_bytes()
+                }
+                _ => continue,
+            };
+            stream.write_all(&reply).await.unwrap();
+        }
+    });
+    let client = directed_client(Arc::new(AtomicU16::new(port))).await;
+    let get = timeout(LIMIT, client.get::<i32>("TEST")).await;
+    get.expect("get never finished").unwrap_err();
+    let put = timeout(LIMIT, client.put("TEST", 1i32)).await;
+    put.expect("put never finished").unwrap_err();
 }

@@ -350,20 +350,23 @@ impl DbrValue {
     ) -> Result<DbrValue, nom::Err<nom::error::Error<&[u8]>>> {
         match data_type {
             DbrBasicType::Enum => {
-                assert!(
-                    item_count == 1,
-                    "Multiple item count makes no sense for enum"
-                );
+                // Multiple item count makes no sense for enum
+                if item_count != 1 {
+                    return Err(nom::Err::Failure(nom::error::Error::new(
+                        data,
+                        nom::error::ErrorKind::Verify,
+                    )));
+                }
                 Ok(DbrValue::Enum(be_u16.parse(data)?.1))
             }
             DbrBasicType::String => Ok(DbrValue::String(
                 data.chunks(40)
                     .map(|d| {
-                        let strlen = d.iter().position(|&c| c == 0x00).unwrap();
-                        str::from_utf8(&d[0..strlen]).unwrap()
+                        // Servers can send any bytes here, and are often not using UTF-8
+                        let strlen = d.iter().position(|&c| c == 0x00).unwrap_or(d.len());
+                        String::from_utf8_lossy(&d[0..strlen]).into_owned()
                     })
                     .take(item_count)
-                    .map(|s| s.to_string())
                     .collect(),
             )),
             DbrBasicType::Char => Ok(DbrValue::Char(count(be_i8, item_count).parse(data)?.1)),
@@ -1084,7 +1087,7 @@ impl Dbr {
         };
 
         // Offset the read buffer to account for metadata padding
-        let data = &data[data_type.get_metadata_padding()..];
+        let (data, _) = nom::bytes::complete::take(data_type.get_metadata_padding())(data)?;
         let value = DbrValue::decode_value(data_type.basic_type, data_count, data)?;
 
         Ok(match data_type.category {
