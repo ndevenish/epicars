@@ -18,7 +18,8 @@ use tokio::{
         mpsc::{self, UnboundedSender},
         oneshot, watch,
     },
-    task::{JoinHandle, JoinSet},
+    task::{AbortHandle, JoinHandle, JoinSet},
+    time::timeout,
 };
 use tokio_stream::StreamExt;
 use tokio_util::{codec::FramedRead, sync::CancellationToken};
@@ -79,6 +80,30 @@ struct Circuit {
     address: SocketAddr,
     cancel: CancellationToken,
     requests_tx: mpsc::Sender<CircuitRequest>,
+    task: AbortHandle,
+}
+
+/// Tells the client that a circuit has closed, when dropped.
+///
+/// This way the client gets told however the circuit's task ends, including by a panic.
+struct CloseNotifier {
+    address: SocketAddr,
+    /// Did we lose the server, as opposed to closing the circuit ourselves?
+    remote_exit: bool,
+    cancel: CancellationToken,
+    client_messages: UnboundedSender<ClientInternalRequest>,
+}
+
+impl Drop for CloseNotifier {
+    fn drop(&mut self) {
+        let _ = self
+            .client_messages
+            .send(ClientInternalRequest::CircuitClosed(
+                self.address,
+                self.remote_exit,
+            ));
+        self.cancel.cancel();
+    }
 }
 
 impl Circuit {
@@ -120,7 +145,7 @@ impl Circuit {
         // Make the internal object
         let inner_cancel = cancel.clone();
         let inner_address = *address;
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             CircuitInternal {
                 address: inner_address,
                 requests_rx,
@@ -138,7 +163,8 @@ impl Circuit {
             }
             .circuit_lifecycle(tcp)
             .await;
-        });
+        })
+        .abort_handle();
 
         debug!("Circuit Ready.");
 
@@ -146,6 +172,7 @@ impl Circuit {
             address: *address,
             cancel,
             requests_tx,
+            task,
         })
     }
 
@@ -430,9 +457,16 @@ struct CircuitInternal {
 impl CircuitInternal {
     async fn circuit_lifecycle(&mut self, tcp: TcpStream) {
         debug!("Started circuit to {}", self.address);
+        let mut notifier = CloseNotifier {
+            address: self.address,
+            remote_exit: true,
+            cancel: self.cancel.clone(),
+            client_messages: self.client_messages.clone(),
+        };
         let (tcp_rx, mut tcp_tx) = split(tcp);
         let mut framed = FramedRead::with_capacity(tcp_rx, ClientMessage::default(), 16384usize);
-        let activity_period = Duration::from_secs_f32(get_default_connection_timeout() / 2.0);
+        let connection_timeout = Duration::from_secs_f32(get_default_connection_timeout());
+        let activity_period = connection_timeout / 2;
         let remote_exit = loop {
             let next_timing_stop =
                 max(self.last_echo_sent_at, self.last_received_message_at) + activity_period;
@@ -470,22 +504,17 @@ impl CircuitInternal {
                 for message in &messages {
                     trace!("Sending {message:?}");
                 }
-                if Message::write_all_messages(&messages, &mut tcp_tx)
-                    .await
-                    .is_err()
-                {
+                // A server that has stopped reading would otherwise block us here for ever
+                let write = Message::write_all_messages(&messages, &mut tcp_tx);
+                if !matches!(timeout(connection_timeout, write).await, Ok(Ok(()))) {
                     error!("Failed to write messages to io stream, aborting");
+                    break true;
                 }
             }
         };
         trace!("Circuit closing");
-        let _ = self
-            .client_messages
-            .send(ClientInternalRequest::CircuitClosed(
-                self.address,
-                remote_exit,
-            ));
-        self.cancel.cancel();
+        notifier.remote_exit = remote_exit;
+        drop(notifier);
         let _ = tcp_tx.shutdown().await;
     }
 
@@ -1698,12 +1727,13 @@ impl Drop for Client {
 mod tests {
     use std::{net::Ipv4Addr, time::Duration};
 
-    use super::{BeaconMap, receive_beacons};
+    use super::{BeaconMap, Circuit, ClientInternalRequest, receive_beacons};
+    use crate::dbr::DbrCategory;
     use crate::messages::{AsBytes, CAMessage, RepeaterConfirm, RepeaterRegister, RsrvIsUp};
     use crate::providers::IntercomProvider;
     use crate::utils::connected_client_server;
-    use crate::{Client, Server, ServerBuilder};
-    use tokio::net::UdpSocket;
+    use crate::{Client, ServerBuilder};
+    use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
     use tracing::info;
     use tracing::level_filters::LevelFilter;
     use tracing_subscriber::fmt::TestWriter;
@@ -1757,6 +1787,28 @@ mod tests {
         .await
         .expect("beacon was not recorded");
         task.abort();
+    }
+
+    /// The client must hear about a circuit closing even if its task never gets to finish
+    #[tokio::test]
+    async fn test_killed_circuit_is_reported() {
+        let mut provider = IntercomProvider::new();
+        let _pv = provider.add_pv("TEST", 10i8).unwrap();
+        let (_client, server) = connected_client_server(provider).await;
+        let address = (Ipv4Addr::LOCALHOST, server.connection_port()).into();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let circuit = Circuit::connect(&address, None, None, tx).await.unwrap();
+        circuit
+            .read_pv("TEST", DbrCategory::Basic)
+            .await
+            .expect("circuit should work to start with");
+
+        circuit.task.abort();
+        let message = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+        assert!(matches!(
+            message,
+            Some(ClientInternalRequest::CircuitClosed(a, true)) if a == address
+        ));
     }
 
     #[tokio::test]

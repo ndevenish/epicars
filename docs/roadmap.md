@@ -63,12 +63,14 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   21, which is `HOST_NAME`; the struct itself already uses 26.
   *Done when* the message round-trips through both parsers.
 
-- [ ] **1.2 One bad message must not end the circuit.** The client logs a decode error and
+- [x] **1.2 One bad message must not end the circuit.** The client logs a decode error and
   carries on (`client.rs`, `circuit_lifecycle`), but `FramedRead` ends the stream after any
   error. Have `ClientMessage`'s decoder skip messages it does not know or cannot parse, since
   the framing is still good. Also remove its `.unwrap()` on `RawMessageDecoder`: broken
   framing should close the circuit, not panic.
   *Done when* a circuit still answers reads after receiving an unknown command.
+  *Also fixed here:* messages over 64 KB were framed wrongly in both directions. Skipping bad
+  messages would have turned that from a reconnect into silence.
 
 - [ ] **1.3 Survive a refused channel.** 1.1 exposes two panics:
   - `CreateChannelFailure` (`client.rs:713`) removes the channel but leaves its
@@ -89,7 +91,7 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   *Done when* a watcher recovers after its first search result pointed at a closed port, and
   a server that always refuses connections sees a bounded number of attempts.
 
-- [ ] **1.5 Always report a dead circuit.** `CircuitClosed` is sent at the end of
+- [x] **1.5 Always report a dead circuit.** `CircuitClosed` is sent at the end of
   `circuit_lifecycle`, so a panic there would leave subscribers `Connected` for ever. Send it
   from a drop guard. Also, a failed write logs "aborting" (`client.rs:477`) but does not
   break the loop; make it do so.
