@@ -12,6 +12,10 @@ pub enum ConnectionState {
     Connecting,
     /// The latest value is live. This is only set once that value can be read.
     Connected,
+    /// The server has stopped answering, but the connection to it is still open
+    ///
+    /// Either it will recover, or this will become [`ConnectionState::Disconnected`].
+    Unresponsive,
     /// The server is no longer sending updates, and we are trying to reconnect
     ///
     /// The last value can still be read, but may be out of date.
@@ -21,7 +25,10 @@ pub enum ConnectionState {
 impl ConnectionState {
     /// Has this connection received a value, and not been lost since?
     pub(crate) fn is_live(self) -> bool {
-        matches!(self, ConnectionState::Connected)
+        matches!(
+            self,
+            ConnectionState::Connected | ConnectionState::Unresponsive
+        )
     }
 }
 

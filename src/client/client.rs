@@ -163,6 +163,7 @@ impl Circuit {
                 pending_writes: Default::default(),
                 last_echo_sent_at: Instant::now(),
                 last_received_message_at: Instant::now(),
+                unresponsive: false,
                 monitors: Default::default(),
                 client_messages: inner_messages,
             }
@@ -463,6 +464,8 @@ struct CircuitInternal {
     /// When the last message was received. Used to calculate Echo timing.
     last_received_message_at: Instant,
     last_echo_sent_at: Instant,
+    /// Has the server taken too long to reply to an Echo?
+    unresponsive: bool,
     // requests_tx: mpsc::Sender<CircuitRequest>,
     requests_rx: mpsc::Receiver<CircuitRequest>,
     cancel: CancellationToken,
@@ -495,14 +498,24 @@ impl CircuitInternal {
         let mut framed = FramedRead::with_capacity(tcp_rx, ClientMessage::default(), 16384usize);
         let connection_timeout = Duration::from_secs_f32(get_default_connection_timeout());
         let activity_period = connection_timeout / 2;
+        // Leave time to notice this before giving up, however short the timeout
+        let echo_period = MAX_ECHO_REPLY_TIME.min(activity_period / 2);
         let remote_exit = loop {
-            let next_timing_stop =
-                max(self.last_echo_sent_at, self.last_received_message_at) + activity_period;
+            let echo_pending = self.last_echo_sent_at > self.last_received_message_at;
+            let next_timing_stop = if echo_pending && !self.unresponsive {
+                self.last_echo_sent_at + echo_period
+            } else {
+                max(self.last_echo_sent_at, self.last_received_message_at) + activity_period
+            };
             let messages_out = select! {
                 _ = self.cancel.cancelled() => break false,
                 incoming = framed.next() => match incoming {
                     Some(message) => match message {
-                        Ok(message) => Some(self.handle_message(message)),
+                        Ok(message) => {
+                            let replies = self.handle_message(message);
+                            self.set_responsive(true);
+                            Some(replies)
+                        }
                         Err(e) => {
                             error!("Got error processing server message: {e}");
                             continue;
@@ -516,9 +529,13 @@ impl CircuitInternal {
                     None => break false,
                 },
                 _ = tokio::time::sleep_until(next_timing_stop.into()) => {
-                    if self.last_echo_sent_at < self.last_received_message_at {
+                    if !echo_pending {
                         self.last_echo_sent_at = Instant::now();
                         Some(vec![Message::Echo])
+                    } else if !self.unresponsive {
+                        warn!("Server {} is not responding", self.address);
+                        self.set_responsive(false);
+                        None
                     } else {
                         // We sent an echo already, this is the termination time
                         error!("Received no reply from server, assuming connection dead");
@@ -913,6 +930,15 @@ impl CircuitInternal {
         }
     }
 
+    fn set_responsive(&mut self, responsive: bool) {
+        if self.unresponsive == responsive {
+            self.unresponsive = !responsive;
+            for monitor in self.monitors.values() {
+                monitor.senders.set_responsive(responsive);
+            }
+        }
+    }
+
     fn report_subscription_end(&self, name: String, attempt: u32, reason: SubscriptionEnd) {
         let _ = self
             .client_messages
@@ -1063,6 +1089,9 @@ impl ActiveSubscription {
         delay.min(MAX_SUBSCRIPTION_DELAY)
     }
 }
+
+/// How long to wait for the reply to an Echo before saying that something is wrong
+const MAX_ECHO_REPLY_TIME: Duration = Duration::from_secs(5);
 
 /// How long to wait before trying to subscribe again. Doubles with each failure in a row
 const MIN_SUBSCRIPTION_DELAY: Duration = Duration::from_secs(1);

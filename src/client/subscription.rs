@@ -85,6 +85,16 @@ impl PvSenders {
         .is_live()
     }
 
+    /// Note whether the server is answering us, if there is a subscription for it to affect
+    pub fn set_responsive(&self, responsive: bool) {
+        let _lock = self.closed.lock().unwrap();
+        self.set_state(|state| match (state, responsive) {
+            (ConnectionState::Connected, false) => ConnectionState::Unresponsive,
+            (ConnectionState::Unresponsive, true) => ConnectionState::Connected,
+            _ => state,
+        });
+    }
+
     /// If nobody is listening, then forget the current value and return `true`.
     ///
     /// It will not be kept up to date, so must not be given to anyone subscribing later.

@@ -139,7 +139,7 @@ Branch `connection-state`. The bugs come first because each one makes the state 
   *Done when* a test sees `Connecting`, `Connected`, `Disconnected`, `Connected` across a
   server restart, with the new value readable at the second `Connected`.
 
-- [ ] **1.8 Add `Unresponsive`.** A server that vanishes without closing TCP is only noticed
+- [x] **1.8 Add `Unresponsive`.** A server that vanishes without closing TCP is only noticed
   after `EPICS_CA_CONN_TMO` (30 s). When an echo goes unanswered for 5 s, mark that circuit's
   subscriptions `Unresponsive`; any message returns them to `Connected`. Sending the echo is
   not itself a sign of trouble, as idle circuits do it routinely.
