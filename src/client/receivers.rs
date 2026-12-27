@@ -332,7 +332,7 @@ where
     /// method. Instead, these conditions will count as "false" for purposes
     /// of matching.
     ///
-    /// If the channel is closed, then [`WatcherRecvError::Closed`] will be returned.
+    /// If the channel is closed, then an error will be returned.
     ///
     /// For details, see [`watch::Receiver::wait_for`].
     ///

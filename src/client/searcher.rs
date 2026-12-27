@@ -189,7 +189,7 @@ impl Searcher {
     /// search timed out.
     ///
     /// PV found through this request will also be sent through to the
-    /// [`Searcher::report_to`] queue, in addition to the receiver.
+    /// [`SearcherBuilder::report_to`] queue, in addition to the receiver.
     pub fn queue_search(&self, name: &str) -> oneshot::Receiver<Option<SocketAddr>> {
         let (ret_send, ret_recv) = oneshot::channel();
         // Send the request into our async search loop
@@ -203,7 +203,7 @@ impl Searcher {
 
     /// Queue a search for a specific PV, never expiring until found
     ///
-    /// Results will only be sent back through the [`Searcher::report_to`]
+    /// Results will only be sent back through the [`SearcherBuilder::report_to`]
     /// channel. This never causes a negative result to be sent, but there
     /// can still be one from a [`Searcher::queue_search`] for the same PV.
     pub fn queue_search_until_found(&self, name: String) {

@@ -70,11 +70,11 @@ What is currently present:
   asynchronously (currently required, and using tokio) but still allow access the
   the current values synchronously. The built-in example providers do this.
 - Mapping Rust `String` to CA `CHAR` arrays back and forth.
+- A `Client`, to find, read, write and subscribe to PVs on other CA servers and IOCs.
+  Subscriptions reconnect by themselves, and can tell you whether their value is still
+  being kept up to date. This is newer and less tested than the server.
 
 What this doesn't do (yet):
-- Work as a client to connect to repeaters, other CA servers, and IOCs. This will be
-  worked on when the server portions are satisfactorily working and ergonomic
-  "enough" to use (this was the reason this implementaiton was written).
 - Match exact behaviours of epics-base in terms of translation, error handling, and
   what it allows. This requires careful study of the EPICS code, and the building of
   an exhaustive test suite - this has not yet become a priority, but it may just be
@@ -87,6 +87,8 @@ What this doesn't do (yet):
 - Work at all without tokio. There are ambition to make this flexible over
   async runtime, specifically [Embassy] for embedded usage, but the only evidence
   of this so far is lightly in some of the design decisions.
+
+Plans for embedded usage and for PVAccess are in the [roadmap](docs/roadmap.md).
 
 
 [EPICS CA protocol]:

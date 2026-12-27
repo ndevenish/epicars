@@ -1961,12 +1961,14 @@ impl Client {
     ///
     /// Although this returns immediately, the reading methods
     /// ([`Watcher::borrow`] and [`Watcher::borrow_and_update`]) will
-    /// fail with [`WatcherError::Uninitialised`] until the first value
+    /// fail with [`Uninitialised`] until the first value
     /// arrives.
     ///
     /// If the connection is lost then the last value can still be read. Use
     /// [`Watcher::is_connected`] or [`Watcher::connection`] to tell whether
     /// it is live.
+    ///
+    /// [`Uninitialised`]: crate::client::WatcherError::Uninitialised
     pub fn watch<T>(&self, name: &str) -> Watcher<T>
     where
         T: Clone + for<'a> TryFrom<&'a DbrValue>,
