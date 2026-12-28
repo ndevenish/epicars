@@ -103,3 +103,76 @@ async fn test_large_array() {
     tokio::time::timeout(timeout, put).await.unwrap().unwrap();
     assert!(pv.load() == reversed, "wrote a different array");
 }
+
+#[tokio::test]
+async fn busy_pv_does_not_strand_another_monitor() {
+    let mut provider = IntercomProvider::new();
+    let a = provider.add_pv("A", 0i32).unwrap();
+    let b = provider.add_pv("B", 0i32).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    let limit = Duration::from_secs(2);
+
+    let mut busy = client.subscribe::<i32>("A");
+    let mut quiet = client.subscribe::<i32>("B");
+    tokio::time::timeout(limit, async {
+        assert_eq!(busy.recv().await.unwrap(), 0);
+        assert_eq!(quiet.recv().await.unwrap(), 0);
+    })
+    .await
+    .expect("initial monitor readings timed out");
+
+    // Fill the circuit's 32 trigger slots without yielding to the server.
+    // B gets exactly one store, so a later wakeup for B cannot hide a loss.
+    for value in 1..=32 {
+        a.store(value);
+    }
+    b.store(1);
+
+    let current = tokio::time::timeout(limit, client.get::<i32>("B"))
+        .await
+        .expect("direct read of B timed out")
+        .unwrap();
+    assert_eq!(current, 1);
+    assert!(quiet.is_connected());
+    let update = tokio::time::timeout(limit, quiet.recv())
+        .await
+        .expect("B's only update was stranded behind notifications for A")
+        .unwrap();
+    assert_eq!(update, current);
+}
+
+#[tokio::test]
+async fn prefixed_monitor_receives_updates_after_initial_read() {
+    let mut provider = IntercomProvider::new();
+    provider.prefix = "PRE:".into();
+    let pv = provider.add_pv("A", 0i32).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    let mut sub = client.subscribe::<i32>("PRE:A");
+    let limit = Duration::from_secs(2);
+    let initial = tokio::time::timeout(limit, sub.recv())
+        .await
+        .expect("initial reading for PRE:A timed out")
+        .unwrap();
+    assert_eq!(initial, 0);
+
+    pv.store(1);
+    let update = tokio::time::timeout(limit, sub.recv())
+        .await
+        .expect("PRE:A missed an update stored under A")
+        .unwrap();
+    assert_eq!(update, 1);
+}
+
+#[test]
+fn local_watcher_starts_with_latest_store_without_receivers() {
+    let mut provider = IntercomProvider::new();
+    let pv = provider.add_pv("A", 0i32).unwrap();
+    for value in [1, 2] {
+        // No receivers before the first store or after the previous watcher drops.
+        pv.store(value);
+        let watcher = pv.watch();
+        assert!(watcher.is_connected());
+        assert_eq!(pv.load(), value);
+        assert_eq!(watcher.borrow().unwrap(), value);
+    }
+}
