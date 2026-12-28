@@ -17,14 +17,14 @@ Line numbers are for `main` at `0a1df1d`, before step 1, so search for the names
 
 ## Where things stand
 
-Steps 0 and 1 are done. **Step 2 is next**, and nothing in it has been started.
+Steps 0 and 1 landed. The [repository review](roadmap-review.md) reproduced four more
+CA failures. **Step 1A is next.** Merge `claude_pva` in Step 2 once those regressions
+pass on both main and the proposed integration. Do this before extracting the shared
+core in Step 3. Step 1B can run in parallel and must pass before release.
 
-Not yet checked, for want of a suitable machine:
-
-- **Beacons over a real network, and launching the real `caRepeater`.** On a host with
-  epics-base and no repeater running, run the `camonitor` example with `-v`, then restart an IOC.
-  Expect `Launched caRepeater`, then `may have just appeared` when the IOC returns.
-- **Any IOC.** Step 1 was only tested against our own server and scripted fakes.
+The review records the original evidence. Track implementation status here and use
+the PVA plan for wire details. Its original server-only estimate does not cover this
+roadmap. Re-estimate after the provider contract, memory baseline and first live PVA read.
 
 Known gaps in the client:
 
@@ -70,7 +70,7 @@ cargo check -p epicars-core --target thumbv8m.main-none-eabihf
 | Three crates in one workspace: `epicars-core`, `epicars` (tokio, today's public API), `epicars-embassy` | Desktop users see no new dependencies or features |
 | Connection state is a separate handle, not part of the watched value | `Watcher::changed()` keeps its meaning, and both can be awaited in one `select!` |
 | Publish the new value first, then `Connected` | `Connected` then always means the value is fresh |
-| Subscriptions use one `Monitor` type, written in the core | Replaces two tokio channels, `SubscriberId` and `cancel_monitor_value`, on every platform |
+| The core owns subscription lifetimes and bounds queued updates | Replaces two tokio channels, `SubscriberId` and `cancel_monitor_value`, on every platform |
 | The core logs through its own macros | `tracing-core` 0.1.37 needs compare-and-swap and `Arc`, which the RP2040 lacks, and has no option to substitute them |
 | Atomics and `Arc` come from `portable-atomic` with `critical-section` on microcontrollers | Neither target has `AtomicU64`; `thumbv6m` has no `Arc`. **Never enable its single-core option: the RP2040 has two cores** |
 | A `Client` speaks one protocol, chosen when it is built; both kinds return the same `Watcher` | Searching both needs a rule for PVs that answer on both. Left for later |
@@ -230,19 +230,59 @@ client, and works for both kinds of client. **The second part needs a machine wi
 and has not been done: `tests/repeater_tests.rs` launches a stand-in for `caRepeater` instead.
 Use a different port in tests, so that they do not disturb a real repeater.
 
+## Step 1A: CA correctness
+
+Keep [the four reproductions](roadmap-review.md#appendix-regression-patch) as regression
+tests. A failing test establishes the bug. Tick each item only after the fix passes.
+
+- [ ] **1A.1 Deliver updates across PVs under load.** Keep `store()` synchronous. A full
+  circuit queue of notifications for A must still let the server discover pending work for B.
+  *Done when* a burst filling the queue for A followed by one store to B delivers B's
+  new value without any further stores. Check the direct read and connection state too.
+- [ ] **1A.2 Deliver prefixed updates.** Preserve the external subscription name or route
+  by subscription identity. *Done when* subscribing to `PRE:A` for a provider exposing
+  `A` under `PRE:` returns both the initial value and the next update.
+- [ ] **1A.3 Keep local watchers current.** Retain the latest store even with no receivers.
+  *Done when* a first watcher and one created after all others dropped both agree with
+  `load()` immediately and report connected.
+- [ ] **1A.4 Retain partially read frames.** Keep framing state across monitor wakeups.
+  *Done when* an Echo split across a monitor update still gets its reply on that circuit.
+  Preserve the existing whole-frame test. Extend coverage to payload splits in 3.8.
+
+## Step 1B: external CA verification
+
+These checks need epics-base and a real network. Record tool versions and results before
+release. The scripted peers and repeater stand-in remain useful automated tests.
+
+- [ ] **1B.1 IOC recovery.** Watch a real IOC, restart it with a different value and
+  confirm disconnect, rediscovery and a fresh value at the next `Connected`.
+- [ ] **1B.2 Repeater lifetime and beacons.** On an isolated host with no repeater,
+  run the `camonitor` example with `-v`. Expect `Launched caRepeater` and, on IOC restart,
+  `may have just appeared`. Verify beacons reach both Rust and C clients and the external
+  repeater keeps working after the launching client exits.
+
 ## Step 2: merge the PVA work so far
 
-- [ ] **2.1 Review and merge `claude_pva`.** Use the local branch: it has been rebased since it
-  was last pushed, so differs from `origin/claude_pva`. It is based on `0a1df1d` and holds PVA plan
-  items 0.1 to 1.7, with 129 library tests passing under `--features pva`. Rebase it over
-  step 1; expect conflicts in `intercom.rs` and `server.rs`, not in `src/pva/`.
-- [ ] **2.2 Correct its documents.** The PVA plan says nothing is implemented. Mark what is
-  done and point to this file for ordering.
-- [ ] **2.3 Test the `pva` feature in CI.**
+- [ ] **2.1 Integrate after Step 1A.** The [trial merge](roadmap-review.md#integration-findings)
+  compared `78c0d1c` and `dd94601` from `0a1df1d`. Local and remote-tracking PVA refs
+  matched then. Check the current tips before integrating. Preserve the client builder,
+  repeater and CA feature gates in `src/lib.rs` and `src/utils.rs`. Recheck the automatic
+  merges in the provider and server against 1A. Adapt `Refuser::monitor_value` in
+  `tests/connection_tests.rs` to `(Value, Meta)` and gate the repeater binary on `ca`.
+- [ ] **2.2 Reconcile documentation.** Verify the PVA plan and contributor guidance
+  agree with this roadmap after integration. Document the monitor payload change for
+  external providers and coordinate its release with the 3.7 migration if possible.
+- [ ] **2.3 Extend CI before merging to main.** Keep the default suite, add tests and
+  Clippy with `--features pva`, and check `cargo check --no-default-features`. PVA still
+  implies CA. Add independent CA and PVA builds when 3.7 removes that dependency.
+  *Done when* the combined tree passes these checks, including all four 1A tests in
+  both test configurations. Merge that tree before starting 3.1.
 
 ## Step 3: the `no_std` core
 
-Behaviour does not change on the desktop: the existing suite must pass throughout.
+Keep desktop behaviour covered by the existing suite throughout. The contracts below
+are requirements. The Rust signatures and appendix prototype are proposals. Refine them
+against the tests and memory measurements.
 
 - [ ] **3.1 Create the workspace and `epicars-core`**, with these features: `std`, `ca`,
   `pva`, and `log` / `defmt` / `tracing` for logging. Add the `thumbv6m` and `thumbv8m.main`
@@ -255,13 +295,25 @@ Behaviour does not change on the desktop: the existing suite must pass throughou
   epoch conversions at the wire boundary (PVA plan 0.3).
 - [ ] **3.4 Move the value model and PVA codecs.** Already shown to compile for both targets
   after import changes and 3.3. Replace `HashMap` with `BTreeMap`. Enforce a limit in the
-  incoming type registry, which today stores whatever a peer sends.
+  incoming type registry, which today stores whatever a peer sends. Limit total storage,
+  entry count and nesting depth, including expanded references. Bound reassembly too.
 - [ ] **3.5 Move the CA codecs.** Replace `io::Write` with appending to a `Vec<u8>`, give
   `MessageError` its own I/O-free variants, and leave the async read and write helpers in the
-  tokio crate. Add a configurable maximum message size.
+  tokio crate. Check lengths and configurable message limits before allocating.
+- [ ] **3.5a Establish an RP2040 memory baseline.** Select a board and network interface.
+  Measure flash, stack and peak heap for a small example with scalar PVs, a waveform
+  and multiple subscribers. Include network buffers in the budget. Record assumptions
+  for any simulated components and repeat with the real driver in 5.5.
 - [ ] **3.6 Add `Monitor`** ([appendix](#appendix-the-monitor-prototype)): one bounded queue
   per subscriber, holding `Arc<Update>`. `send` is synchronous and never waits; when full it
   drops the oldest value and counts it. Dropping the `Monitor` unsubscribes.
+  Define how each protocol reports overflow and how zero capacity is handled.
+  Order registration and the initial reading atomically with concurrent stores.
+  Distinguish latest-value watchers from ordered subscriptions. Keep wakeups and
+  expensive drops outside critical sections.
+  *Done when* tests cover a store racing registration, slow and fast consumers,
+  publisher shutdown waking readers, and repeated subscribe/drop on a quiet PV
+  without unbounded retention of weak references.
 - [ ] **3.7 Redesign `Provider` around neutral types:**
 
   ```rust
@@ -274,6 +326,12 @@ Behaviour does not change on the desktop: the existing suite must pass throughou
       fn record_type(&self, name: &str) -> Option<String>;  // was DBR_CLASS_NAME
   }
   ```
+
+  Preserve scalar versus array identity (including lengths zero and one), maximum
+  length, enum choices versus numeric unsigned shorts, and metadata across writes.
+  Decide how to expose this stable schema, for example `describe() -> PvDescriptor`,
+  and how to distinguish alarm, value and property changes for protocol filters.
+  Move padding into the neutral layer and measure copies for scalars and waveforms.
 
   Type conversion moves into the CA server. `Default`, `MonitorMask`, `SubscriberId` and the
   trigger channel all go. This breaks existing `Provider` implementations, so note it in the
@@ -293,23 +351,27 @@ Behaviour does not change on the desktop: the existing suite must pass throughou
   }
   ```
 
-  `Circuit::handle_message` already returns `Vec<Message>`, so this is mostly removing
-  tokio types. Replace the `unwrap()`s a remote client can reach, such as an unknown channel
-  ID: on a microcontroller a panic takes down the whole device.
-  *Done when* the tokio server runs on it with the existing suite unchanged, and a test
-  drives a full session with no sockets, delivering its bytes one at a time.
+  Bound per-circuit input, output, channels and operations. Define how a driver
+  resumes when output space returns. Poll monitors fairly alongside reads and
+  deadlines. Replace reachable panics with controlled errors.
+  *Done when* the desktop suite passes, a socket-free session interleaves monitor
+  output with byte-at-a-time headers and payloads, and a slow reader cannot starve
+  another client or exceed its budget.
 
 ## Step 4: PVA server
 
-Follow PVA plan 1.8 to 2.14, with the changes listed below.
+Follow PVA plan 1.8 to 2.14. Arrange both toolsets before starting. Bring up a minimal
+driver alongside 4.3. Verify connection validation and one read-only NTScalar with both
+implementations first, then PUT and MONITOR, then arrays, enums, field selection and
+pipeline flow control. Keep only sanitized capture fixtures in Git.
 
-- [ ] **4.1 Messages and framing** (1.8, 1.9), as a plain framer in the core.
+- [ ] **4.1 Messages, framing and values** (1.8, 1.9, 1.11). In the core, encode and
+  decode structured values against their fields, including bitsets and partial updates.
 - [ ] **4.2 Normative types** (1.10), checked against the captures.
 - [ ] **4.3 Server circuit** (2.5 to 2.11), implementing `Circuit` from 3.8.
 - [ ] **4.4 tokio driver** (2.1 to 2.4, 2.12), sharing code with the CA one.
 - [ ] **4.5 Interop.** Run `pvget`, `pvput`, `pvmonitor`, `pvinfo` and `pvlist`, and the
-  pvxs equivalents, against the example server. **Neither toolset is on the `PATH` of the
-  development machine, so arrange this before starting step 4.**
+  pvxs equivalents, against the example server.
   *Done when* both toolsets pass, and one `store()` reaches `camonitor` and `pvmonitor`.
 
 ## Step 5: Embassy server
@@ -328,7 +390,7 @@ Follow PVA plan 1.8 to 2.14, with the changes listed below.
   *Done when*, on a real board, `caget`, `camonitor`, `pvget` and `pvmonitor` work, it
   recovers from losing the network, and an overnight run with a client connecting and
   disconnecting shows no heap growth. **Needs hardware and someone to run it.**
-- [ ] **5.5 Measure and reduce memory.** Record flash, heap and stack use. Copying a basic PVA
+- [ ] **5.5 Measure and reduce memory.** Compare flash, heap and stack use with 3.5a under churn and reconnects. Copying a basic PVA
   scalar takes 15 allocations (756 bytes on a 64-bit machine); start with borrowed names for
   the standard fields.
 
@@ -363,7 +425,7 @@ The CA client moves first, so that the PVA client is written once, in the final 
 
 ## Changes to the PVA plan
 
-| PVA plan item | Change | Step |
+| Original PVA plan item | Change | Step |
 |---|---|---|
 | Phase 3, `Provider` | Done **before** the server, not after | 3.7 |
 | 0.3, timestamps | Not stored as `SystemTime` | 3.3 |
@@ -378,8 +440,8 @@ The CA client moves first, so that the PVA client is written once, in the final 
 
 ## Open questions
 
-- Which RP2040 board and network interface (Wi-Fi or wired)? Needed by 5.4.
-- Where will the EPICS and pvxs tools run for interop tests? Needed by 4.5.
+- Which RP2040 board and network interface (Wi-Fi or wired)? Needed by 3.5a.
+- Where will the EPICS and pvxs tools run for interop tests? Needed before 4.1.
 
 ## Appendix: the `Monitor` prototype
 
