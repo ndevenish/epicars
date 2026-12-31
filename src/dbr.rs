@@ -77,7 +77,7 @@ use std::{
 use crate::messages::ErrorCondition;
 
 // Constants from EPICS
-const MAX_STRING_SIZE: usize = 40;
+pub(crate) const MAX_STRING_SIZE: usize = 40;
 const MAX_UNITS_SIZE: usize = 8;
 const MAX_ENUM_STRING_SIZE: usize = 26;
 const MAX_ENUM_STATES: usize = 16;

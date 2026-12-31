@@ -1,0 +1,156 @@
+//! What the client sends when it writes, which depends on the type of the PV
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use epicars::{
+    Client, Provider,
+    client::{PutError, PutValue},
+    dbr::{Dbr, DbrType, DbrValue},
+    messages::{Access, ErrorCondition, MonitorMask},
+    providers::{IntercomProvider, SubscriberId},
+    utils::connected_client_server,
+};
+use tokio::sync::{broadcast, mpsc};
+
+/// Keeps what arrived, as our server accepts some types that an IOC does not
+#[derive(Clone, Default)]
+struct Recorder {
+    inner: IntercomProvider,
+    written: Arc<Mutex<Option<DbrValue>>>,
+}
+
+impl Provider for Recorder {
+    fn provides(&self, pv_name: &str) -> bool {
+        self.inner.provides(pv_name)
+    }
+    fn read_value(&self, pv_name: &str, kind: Option<DbrType>) -> Result<Dbr, ErrorCondition> {
+        self.inner.read_value(pv_name, kind)
+    }
+    fn get_access_right(&self, pv_name: &str, user: Option<&str>, host: Option<&str>) -> Access {
+        self.inner.get_access_right(pv_name, user, host)
+    }
+    fn write_value(&mut self, pv_name: &str, value: Dbr) -> Result<(), ErrorCondition> {
+        *self.written.lock().unwrap() = Some(value.value().clone());
+        self.inner.write_value(pv_name, value)
+    }
+    fn monitor_value(
+        &mut self,
+        pv_name: &str,
+        data_type: DbrType,
+        data_count: usize,
+        mask: MonitorMask,
+        trigger: mpsc::Sender<String>,
+    ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+        self.inner
+            .monitor_value(pv_name, data_type, data_count, mask, trigger)
+    }
+    fn cancel_monitor_value(
+        &mut self,
+        pv_name: &str,
+        subscriber: SubscriberId,
+        data_type: DbrType,
+        data_count: usize,
+    ) {
+        self.inner
+            .cancel_monitor_value(pv_name, subscriber, data_type, data_count)
+    }
+}
+
+async fn put(client: &Client, name: &str, value: impl Into<PutValue>) -> Result<(), PutError> {
+    tokio::time::timeout(Duration::from_secs(2), client.put(name, value))
+        .await
+        .expect("put timed out")
+}
+
+fn text(value: &str) -> Option<DbrValue> {
+    Some(DbrValue::String(vec![value.to_string()]))
+}
+
+fn bytes(value: &str) -> Option<DbrValue> {
+    Some(DbrValue::Char(value.bytes().map(|b| b as i8).collect()))
+}
+
+#[tokio::test]
+async fn text_is_sent_as_a_string_to_a_string_pv() {
+    let mut recorder = Recorder::default();
+    let pv = recorder
+        .inner
+        .add_pv("S", vec!["start".to_string()])
+        .unwrap();
+    let written = recorder.written.clone();
+    let (client, _server) = connected_client_server(recorder).await;
+
+    for value in ["written", "w", ""] {
+        put(&client, "S", value).await.unwrap();
+        assert_eq!(written.lock().unwrap().take(), text(value));
+        assert_eq!(pv.load(), vec![value.to_string()]);
+    }
+    put(&client, "S", "owned".to_string()).await.unwrap();
+    assert_eq!(written.lock().unwrap().take(), text("owned"));
+}
+
+#[tokio::test]
+async fn text_written_to_a_number_is_the_number() {
+    let mut recorder = Recorder::default();
+    let pv = recorder.inner.add_pv("N", 0i32).unwrap();
+    let (client, _server) = connected_client_server(recorder).await;
+
+    put(&client, "N", "5").await.unwrap();
+    assert_eq!(pv.load(), 5);
+}
+
+/// Long strings are `Char` arrays, so those still get the bytes
+#[tokio::test]
+async fn text_is_sent_as_bytes_to_a_char_pv() {
+    let mut recorder = Recorder::default();
+    let pv = recorder.inner.add_pv("LONG", "".to_string()).unwrap();
+    let written = recorder.written.clone();
+    let (client, _server) = connected_client_server(recorder).await;
+
+    let long = "x".repeat(100);
+    put(&client, "LONG", long.as_str()).await.unwrap();
+    assert_eq!(written.lock().unwrap().take(), bytes(&long));
+    assert_eq!(pv.load(), long);
+}
+
+/// A `Char` that did not come from text is a number
+#[tokio::test]
+async fn numbers_are_not_sent_as_text() {
+    let mut recorder = Recorder::default();
+    let pv = recorder
+        .inner
+        .add_pv("S", vec!["start".to_string()])
+        .unwrap();
+    let written = recorder.written.clone();
+    let (client, _server) = connected_client_server(recorder).await;
+
+    // Our server cannot store this in a string, but an IOC does, as "119"
+    let _ = put(&client, "S", 119i8).await;
+    assert_eq!(
+        written.lock().unwrap().take(),
+        Some(DbrValue::Char(vec![119]))
+    );
+    drop(pv);
+}
+
+#[tokio::test]
+async fn a_string_that_does_not_fit_is_an_error() {
+    let mut recorder = Recorder::default();
+    let pv = recorder
+        .inner
+        .add_pv("S", vec!["start".to_string()])
+        .unwrap();
+    let (client, _server) = connected_client_server(recorder).await;
+
+    let fits = "x".repeat(39);
+    put(&client, "S", fits.as_str()).await.unwrap();
+    for result in [
+        put(&client, "S", "y".repeat(40)).await,
+        put(&client, "S", vec!["y".repeat(40)]).await,
+    ] {
+        assert!(matches!(result, Err(PutError::StringTooLong)), "{result:?}");
+    }
+    assert_eq!(pv.load(), vec![fits]);
+}
