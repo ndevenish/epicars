@@ -1,6 +1,8 @@
 use core::panic;
 use std::time::Duration;
 
+use epicars::Provider;
+use epicars::dbr::Dbr;
 use epicars::providers::IntercomProvider;
 use epicars::providers::intercom::Intercom;
 use epicars::utils::connected_client_server;
@@ -104,6 +106,58 @@ async fn two_servers_over_one_provider_each_get_their_own_monitors() {
             value = sub.recv() => assert_eq!(value.unwrap(), 413),
         }
     }
+}
+
+/// A readback follows its PV, whether that was changed by the application or a client
+#[tokio::test]
+async fn automatic_rbv_sends_updates() {
+    let limit = Duration::from_secs(2);
+    for prefix in ["", "PRE:"] {
+        let mut provider = IntercomProvider::new();
+        provider.prefix = prefix.to_string();
+        let pv = provider
+            .build_pv("X", vec![0i32])
+            .rbv(true)
+            .minimum_length(1)
+            .build()
+            .unwrap();
+        let (client, _server) = connected_client_server(provider).await;
+        let mut readback = client.subscribe::<Vec<i32>>(&format!("{prefix}X_RBV"));
+        let mut next = async || {
+            tokio::time::timeout(limit, readback.recv())
+                .await
+                .expect("no update for the readback")
+                .unwrap()
+        };
+        assert_eq!(next().await, [0]);
+
+        pv.store(vec![1, 2, 3]);
+        assert_eq!(next().await, [1, 2, 3]);
+        // The minimum length grows to the longest value so far
+        pv.store(vec![4]);
+        assert_eq!(next().await, [4, 0, 0]);
+
+        let name = format!("{prefix}X");
+        let put = client.put(&name, vec![5i32]);
+        tokio::time::timeout(limit, put).await.unwrap().unwrap();
+        assert_eq!(next().await, [5, 0, 0]);
+    }
+}
+
+#[tokio::test]
+async fn automatic_rbv_has_the_same_timestamp() {
+    let mut provider = IntercomProvider::new();
+    let pv = provider.build_pv("X", 0i32).rbv(true).build().unwrap();
+    let read = |name| match provider.read_value(name, None).unwrap() {
+        Dbr::Time { timestamp, .. } => timestamp,
+        dbr => panic!("no timestamp: {dbr:?}"),
+    };
+    assert_eq!(read("X"), read("X_RBV"));
+    let created = read("X");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    pv.store(1);
+    assert!(read("X") > created);
+    assert_eq!(read("X"), read("X_RBV"));
 }
 
 #[tokio::test]
