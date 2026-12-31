@@ -178,14 +178,17 @@ pub mod test {
     use crate::{
         Provider, ServerBuilder, ServerHandle,
         dbr::{Dbr, DbrType},
-        messages::{ClientMessage, ClientName, CreateChannel, HostName, Message, Version},
+        messages::{
+            AsBytes, ClientMessage, ClientName, CreateChannel, HostName, Message, Version,
+            parse_search_packet,
+        },
         providers::{ErrorCondition, IntercomProvider, MonitorMask, SubscriberId},
     };
     use futures::{sink::SinkExt, stream};
     use futures_sink::Sink;
     use tokio::{
         io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
-        net::TcpStream,
+        net::{TcpStream, UdpSocket},
         sync::{broadcast, mpsc},
     };
     use tokio_stream::{Stream, StreamExt};
@@ -271,6 +274,26 @@ pub mod test {
             ClientMessage::default(),
             Message::default(),
         )
+    }
+
+    /// Wait for a search, and answer that the PVs are on a TCP port of this host
+    ///
+    /// This ignores anything else. Tests run at the same time, so this port could have belonged
+    /// to another one that something is still sending to.
+    pub async fn answer_search(socket: &UdpSocket, port: impl Fn() -> u16) {
+        let mut buf = vec![0; 0xFFFF];
+        let (searches, from) = loop {
+            let (size, from) = socket.recv_from(&mut buf).await.unwrap();
+            if let Ok(searches) = parse_search_packet(&buf[..size]) {
+                break (searches, from);
+            }
+        };
+        for search in searches {
+            let mut reply = Version::default().as_bytes();
+            reply.extend(search.respond(None, port(), true).as_bytes());
+            // The client could have gone by now
+            let _ = socket.send_to(&reply, from).await;
+        }
     }
 
     pub async fn test_server<T>(provider: T) -> ServerHandle
