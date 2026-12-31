@@ -91,6 +91,7 @@ where
             value: self.value.into(),
             minimum_length: self.minimum_length,
             is_text: T::is_text(),
+            can_load: |value| T::try_from(value).is_ok(),
             epics_record_type: self
                 .class_name
                 .or(T::get_default_record_type().map(|v| v.to_string())),
@@ -114,6 +115,8 @@ struct PV {
     minimum_length: Option<usize>,
     /// Whether the value is text kept as a Char array, instead of numbers
     is_text: bool,
+    /// Whether the application could load this value as the type that it chose
+    can_load: fn(&DbrValue) -> bool,
     /// The last time this value was written
     timestamp: SystemTime,
     /// Channel to send updates to any interested listeners
@@ -184,8 +187,12 @@ impl PV {
             DbrValue::String(_) => value
                 .parse_into(native_type)
                 .map_err(|_| ErrorCondition::NoConvert)?,
-            _ => value.clone(),
+            _ => value.convert_to(native_type)?,
         };
+        // Loading it later would panic, such as for text that is not UTF-8
+        if !(self.can_load)(&value) {
+            return Err(ErrorCondition::NoConvert);
+        }
         self.store(&value)
     }
 
@@ -221,6 +228,7 @@ impl Default for PV {
             value: DbrValue::Int(vec![0]),
             minimum_length: None,
             is_text: false,
+            can_load: |_| true,
             timestamp: SystemTime::now(),
             sender: broadcast::Sender::new(256),
             watcher: watch::Sender::new(None),

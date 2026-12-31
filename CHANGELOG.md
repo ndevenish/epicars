@@ -3,6 +3,13 @@
 This lists the changes that matter to users of the crate, by version. Until 1.0, any `0.x.0`
 version can have breaking changes.
 
+## 0.2.1 (unreleased)
+
+### Fixed
+
+- A client could make `Intercom::load` panic, by writing bytes that are not valid UTF-8 to a `String`
+  PV, or an empty array to a PV with a single number. These writes are now refused.
+
 ## 0.2.0 (2026-12-31)
 
 This adds a client and a CA repeater, and fixes many problems in the server. Most programs that
