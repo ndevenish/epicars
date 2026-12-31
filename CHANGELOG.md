@@ -1,0 +1,88 @@
+# Changelog
+
+This lists the changes that matter to users of the crate, by version. Until 1.0, any `0.x.0`
+version can have breaking changes.
+
+## 0.2.0 (unreleased)
+
+This adds a client and a CA repeater, and fixes many problems in the server. Most programs that
+use 0.1 need some changes, which are described first.
+
+### Breaking changes
+
+- **Keep what `ServerBuilder::start` returns.** It is now a `ServerHandle`, and dropping that stops
+  the server. In 0.1 the server carried on. Assign it to a name such as `_server`, but not to `_`,
+  which drops it immediately. The error is now `()` instead of an `io::Error`.
+- **Every PV now has an `Intercom<T>`.** `VecIntercom`, `StringIntercom`, `add_vec_pv` and
+  `add_string_pv` are gone. `Intercom::store` takes the value instead of a reference, and no longer
+  needs the `Intercom` to be `mut`:
+
+  | 0.1 | 0.2 |
+  |---|---|
+  | `value.store(&42)` | `value.store(42)` |
+  | `add_vec_pv(name, vec, None)` | `add_pv(name, vec)` |
+  | `add_vec_pv(name, vec, Some(10))` | `build_pv(name, vec).minimum_length(10).build()` |
+  | `add_string_pv(name, "text", Some(100))` | `build_pv(name, "text".to_string()).minimum_length(100).build()` |
+  | `add_pv(name, "text".to_string())` | `add_pv(name, vec!["text".to_string()])` |
+
+- **A `String` PV is now sent as a `Char` array**, as `add_string_pv` did. Use a `Vec<String>` for CA
+  strings, as in the last row above.
+- **Clients have to write text to a `String` PV as a `Char` array**, such as with `caput -S`. Without
+  `-S`, `caput` sends a CA string, which is now taken to be a number, and refused if it is not one.
+  PVs from `add_string_pv` accepted this in 0.1.
+- **The `messages` module is private.** Import `Access`, `ErrorCondition` and `MonitorMask` from
+  `providers` instead. The first two no longer convert from `u32`.
+- **If you implement `Provider`:**
+  - It now has to implement `Default`.
+  - `monitor_value` returns a `SubscriberId` with the receiver. Get one from `SubscriberId::new()`.
+  - Implement `cancel_monitor_value` to clean up. It is called once for each subscription, when a
+    client unsubscribes, closes the channel or disconnects, or the server stops.
+- **In `dbr`:** `Dbr::Graphics` and `Dbr::Control` now have fields, and `Dbr` and `DbrCategory` have a
+  new `ClassName` variant. `IntoDbrBasicType` is gone.
+
+### Added
+
+- `Client`, to find, read, write and subscribe to PVs on other CA servers and IOCs.
+  - `subscribe` receives every update, and `watch` follows the latest value. Both reconnect by
+    themselves, and can tell you whether the value is still being kept up to date.
+  - It needs a CA repeater. If there is not one running then it launches `caRepeater` from EPICS
+    base, or otherwise does the job itself, using port 5065. `ClientBuilder` can change this.
+- `Repeater` and the `epicars-repeater` program, to have a CA repeater without EPICS base.
+- `Searcher`, to only find which server has a PV.
+- `BroadcastWatcher`, to see the searches and beacons on the network.
+- `IntercomProvider::build_pv`, to make a PV read only, add a read only `_RBV` name for it, or set
+  its record type or minimum length.
+- `IntercomProvider::prefix`, which goes before the name of every PV.
+- `Intercom::subscribe` and `Intercom::watch`, to be told when a value changes.
+- `bool` PVs.
+- `ServerHandle`, to stop a server or wait for it, get its ports, and receive a `ServerEvent` when
+  clients connect, read, write and so on.
+- `ServerBuilder::beacons` turns beacons off, and `cancellation_token` stops the server from a token.
+- The server answers requests for the record type of a PV (`DBR_CLASS_NAME`), and for the `GR` and
+  `CTRL` types. There is not yet a way to set alarms, units, precision or limits, so clients get
+  defaults for these.
+- The server and client use `EPICS_CA_SERVER_PORT` and `EPICS_CA_REPEATER_PORT`. The server also uses
+  `EPICS_CA_BEACON_PERIOD`, and the client `EPICS_CA_ADDR_LIST`, `EPICS_CA_AUTO_ADDR_LIST`
+  and `EPICS_CA_CONN_TMO`.
+- `caget`, `camonitor` and `searcher` examples.
+
+### Fixed
+
+All of these are in the server:
+
+- Subscribing now sends the current value immediately, instead of nothing until it next changed.
+- Clients can unsubscribe, and can have several subscriptions to the same PV.
+- Clients can write any type that converts to the type of the PV. Anything other than a string used
+  to disconnect them.
+- Writes that ask for confirmation, such as from `caput -c`, are now answered.
+- Many updates in quick succession no longer disconnect clients, or hold up updates to other PVs.
+- An update arriving while a message was partly received no longer corrupts the connection.
+- Messages over 64 KB now work.
+- CA strings can have all 39 characters, instead of 38, and only as many are sent as were asked for.
+- A request for a channel that does not exist gets an error, as does any error from
+  `Provider::read_value`. Both used to disconnect the client.
+- Failing to send a beacon no longer stops all later ones.
+
+## 0.1.2 and earlier
+
+The first versions, from August 2025, with only a server.
