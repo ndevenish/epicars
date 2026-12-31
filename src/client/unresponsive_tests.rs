@@ -1,10 +1,7 @@
 //! Servers that stop answering, without closing the connection
-//!
-//! Separate from the other tests because this has to change the timeout for the whole
-//! process, and for the same reason there must only be one test here.
 use std::{sync::Arc, time::Duration};
 
-use epicars::{
+use crate::{
     ClientBuilder, ServerBuilder,
     client::{
         ConnectionState::{self, *},
@@ -82,6 +79,7 @@ async fn states(outage: Option<(Duration, Duration)>) -> Vec<(ConnectionState, D
     let client = ClientBuilder::new()
         .broadcast_to(vec![search_address])
         .repeater_mode(RepeaterMode::RegisterOnly)
+        .connection_timeout(CONNECTION_TIMEOUT)
         .start()
         .await
         .unwrap();
@@ -145,6 +143,7 @@ async fn time_to_fail(open_channel: bool) -> Duration {
     let client = ClientBuilder::new()
         .broadcast_to(vec![search_address])
         .repeater_mode(RepeaterMode::RegisterOnly)
+        .connection_timeout(CONNECTION_TIMEOUT)
         .start()
         .await
         .unwrap();
@@ -159,53 +158,43 @@ async fn time_to_fail(open_channel: bool) -> Duration {
     start.elapsed()
 }
 
-#[test]
-fn notices_unresponsive_servers() {
-    // Safety: There is only one test in this file, and it has not started any threads yet
-    unsafe {
-        std::env::set_var(
-            "EPICS_CA_CONN_TMO",
-            CONNECTION_TIMEOUT.as_secs().to_string(),
-        )
-    };
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(async {
-        let cut = CONNECTION_TIMEOUT / 8;
-        let (idle, recovered, lost, read, open) = tokio::join!(
-            tokio::spawn(states(None)),
-            // Back whilst unresponsive, so between 3/4 and all of the timeout
-            tokio::spawn(states(Some((cut, CONNECTION_TIMEOUT * 7 / 8)))),
-            tokio::spawn(states(Some((cut, CONNECTION_TIMEOUT * 10)))),
-            tokio::spawn(timeout(CONNECTION_TIMEOUT * 2, time_to_fail(true))),
-            tokio::spawn(timeout(CONNECTION_TIMEOUT * 2, time_to_fail(false))),
-        );
-        for taken in [read, open] {
-            let taken = taken.unwrap().expect("request never finished");
-            assert!(
-                taken.abs_diff(CONNECTION_TIMEOUT) < Duration::from_millis(500),
-                "request failed after {taken:?}"
-            );
-        }
-        let names = |s: &[(ConnectionState, Duration)]| s.iter().map(|s| s.0).collect::<Vec<_>>();
-
-        let idle = idle.unwrap();
-        assert_eq!(names(&idle), [Connected], "{idle:?}");
-        let recovered = recovered.unwrap();
-        assert_eq!(
-            names(&recovered),
-            [Connected, Unresponsive, Connected],
-            "{recovered:?}"
-        );
-        let lost = lost.unwrap();
-        assert_eq!(
-            names(&lost),
-            [Connected, Unresponsive, Disconnected],
-            "{lost:?}"
-        );
-        let given_up_after = lost[2].1 - lost[0].1;
+#[tokio::test]
+async fn notices_unresponsive_servers() {
+    let cut = CONNECTION_TIMEOUT / 8;
+    let (idle, recovered, lost, read, open) = tokio::join!(
+        tokio::spawn(states(None)),
+        // Back whilst unresponsive, so between 3/4 and all of the timeout
+        tokio::spawn(states(Some((cut, CONNECTION_TIMEOUT * 7 / 8)))),
+        tokio::spawn(states(Some((cut, CONNECTION_TIMEOUT * 10)))),
+        tokio::spawn(timeout(CONNECTION_TIMEOUT * 2, time_to_fail(true))),
+        tokio::spawn(timeout(CONNECTION_TIMEOUT * 2, time_to_fail(false))),
+    );
+    for taken in [read, open] {
+        let taken = taken.unwrap().expect("request never finished");
         assert!(
-            given_up_after.abs_diff(CONNECTION_TIMEOUT) < Duration::from_millis(500),
-            "gave up after {given_up_after:?}"
+            taken.abs_diff(CONNECTION_TIMEOUT) < Duration::from_millis(500),
+            "request failed after {taken:?}"
         );
-    });
+    }
+    let names = |s: &[(ConnectionState, Duration)]| s.iter().map(|s| s.0).collect::<Vec<_>>();
+
+    let idle = idle.unwrap();
+    assert_eq!(names(&idle), [Connected], "{idle:?}");
+    let recovered = recovered.unwrap();
+    assert_eq!(
+        names(&recovered),
+        [Connected, Unresponsive, Connected],
+        "{recovered:?}"
+    );
+    let lost = lost.unwrap();
+    assert_eq!(
+        names(&lost),
+        [Connected, Unresponsive, Disconnected],
+        "{lost:?}"
+    );
+    let given_up_after = lost[2].1 - lost[0].1;
+    assert!(
+        given_up_after.abs_diff(CONNECTION_TIMEOUT) < Duration::from_millis(500),
+        "gave up after {given_up_after:?}"
+    );
 }

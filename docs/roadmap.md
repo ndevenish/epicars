@@ -50,6 +50,9 @@ For the release notes, as there is no changelog until 1C.3:
   ones start with the current value.
 - `get` can fail with `GetError::TimedOut`, and `put` with `PutError::TimedOut`. These types are
   now exported, and an exhaustive `match` on them would need the new case.
+- The `messages` module is now private. Import `Access`, `ErrorCondition` and `MonitorMask` from
+  `providers`. The first two no longer convert from `u32`.
+- `BroadcastWatcher` shows the searches and beacons on the network.
 - Messages over 64 KB now work, in both the client and the server.
 - The client can read every `GR` and `CTRL` type, which used to panic. `DbrGraphics::Enum` now has
   the choices.
@@ -331,7 +334,7 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   *Done when* `cargo test` also compiles the README examples, `cargo doc` has no warnings, and
   every public item in the client, server and providers is documented. Turn on `missing_docs` for
   those modules, so that it stays that way.
-- [ ] **1C.2 Make `messages` private.** It is the raw CA protocol, which users should not need or
+- [x] **1C.2 Make `messages` private.** It is the raw CA protocol, which users should not need or
   depend on.
   - Three of its types are needed to write a `Provider`: `Access`, `ErrorCondition` and
     `MonitorMask`. Export them from `providers`, until 3.7 replaces them.

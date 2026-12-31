@@ -1,17 +1,17 @@
 //! Making sure that there is a CA repeater to get beacons from
 use std::{
     io::{self, ErrorKind},
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use tokio::{net::UdpSocket, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
     Repeater,
-    messages::{AsBytes, RepeaterRegister},
+    messages::{AsBytes, CAMessage, RepeaterConfirm, RepeaterRegister, RsrvIsUp},
 };
 
 /// How often to register, in case the repeater has been replaced
@@ -73,8 +73,30 @@ impl RepeaterKeeper {
         }
     }
 
+    /// Handle a packet from the repeater, and return the address and beacon ID of each server
+    /// that it has a beacon from
+    pub fn receive(&mut self, packet: &[u8], from: SocketAddr) -> Vec<(SocketAddr, u32)> {
+        let mut beacons = Vec::new();
+        // There can be several messages in one packet
+        let mut input = packet;
+        while !input.is_empty() {
+            if let Ok((rest, beacon)) = RsrvIsUp::parse(input) {
+                trace!("Observed beacon: {beacon:?}");
+                let ip = beacon.server_ip.map_or(from.ip(), IpAddr::V4);
+                beacons.push(((ip, beacon.server_port).into(), beacon.beacon_id));
+                input = rest;
+            } else if let Ok((rest, _)) = RepeaterConfirm::parse(input) {
+                self.confirm();
+                input = rest;
+            } else {
+                break; // e.g. the repeater checking whether we are still here
+            }
+        }
+        beacons
+    }
+
     /// The repeater answered us
-    pub fn confirm(&mut self) {
+    fn confirm(&mut self) {
         if !self.answered && self.unanswered > 0 {
             debug!("Registered with CA repeater on port {}", self.port);
         }

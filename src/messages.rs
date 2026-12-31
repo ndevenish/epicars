@@ -1154,7 +1154,7 @@ impl CAMessage for CreateChannelFailure {
     }
 }
 
-/// Enumerate access rights for [`AccessRights`] message
+/// What a client is allowed to do with a PV
 #[derive(Debug, Copy, Clone, Default)]
 pub enum Access {
     #[default]
@@ -1175,9 +1175,9 @@ impl Display for Access {
     }
 }
 
-impl TryFrom<u32> for Access {
-    type Error = MessageError;
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
+impl Access {
+    /// From the number in a message
+    fn from_code(value: u32) -> Result<Self, MessageError> {
         match value {
             0 => Ok(Access::None),
             1 => Ok(Access::Read),
@@ -1207,7 +1207,7 @@ impl TryFrom<RawMessage> for AccessRights {
         value.expect_id(22)?;
         Ok(Self {
             client_id: value.field_3_parameter_1,
-            access_rights: value.field_4_parameter_2.try_into()?,
+            access_rights: Access::from_code(value.field_4_parameter_2)?,
         })
     }
 }
@@ -1543,7 +1543,7 @@ impl TryFrom<RawMessage> for EventAddResponse {
                 .map_err(|_| MessageError::ErrorResponse(ErrorCondition::BadType))?,
             data_count: value.field_2_data_count,
             subscription_id: value.field_4_parameter_2,
-            status_code: value.field_3_parameter_1.try_into()?,
+            status_code: ErrorCondition::from_code(value.field_3_parameter_1)?,
             data: value.payload,
         })
     }
@@ -1952,7 +1952,7 @@ enum ErrorSeverity {
     Fatal = 5,
 }
 
-/// Possible error codes for [`ECAError`] messages.
+/// Possible reasons for a request to fail, which are sent to the client
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ErrorCondition {
     Normal = 0,
@@ -2172,9 +2172,9 @@ impl std::fmt::Display for ErrorCondition {
     }
 }
 
-impl TryFrom<u32> for ErrorCondition {
-    type Error = MessageError;
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
+impl ErrorCondition {
+    /// From the number in a message
+    fn from_code(value: u32) -> Result<Self, MessageError> {
         match value.shr(3) {
             x if x == Self::Normal as u32 => Ok(Self::Normal),
             x if x == Self::AllocMem as u32 => Ok(Self::AllocMem),
@@ -2282,7 +2282,7 @@ impl TryFrom<&RawMessage> for ECAError {
 
         Ok(ECAError {
             client_id: value.field_3_parameter_1,
-            condition: ErrorCondition::try_from(value.field_4_parameter_2)?,
+            condition: ErrorCondition::from_code(value.field_4_parameter_2)?,
             original_request: header,
             error_message: padded_string(i.len())(i)?.1,
         })
@@ -2297,7 +2297,7 @@ impl TryFrom<RawMessage> for ECAError {
 
         Ok(ECAError {
             client_id: value.field_3_parameter_1,
-            condition: ErrorCondition::try_from(value.field_4_parameter_2)?,
+            condition: ErrorCondition::from_code(value.field_4_parameter_2)?,
             original_request: header,
             error_message: padded_string(i.len())(i)?.1,
         })
