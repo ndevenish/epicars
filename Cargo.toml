@@ -5,6 +5,17 @@ edition = "2024"
 license = "BSD-3-Clause"
 repository = "https://github.com/ndevenish/epicars"
 description = "Standalone, pure rust implementation of EPICS CA protocol"
+# Only needed for working on the crate, so not published
+exclude = [
+    "/.github",
+    "/.gitattributes",
+    "/.gitignore",
+    "/.pre-commit-config.yaml",
+    "/AGENTS.md",
+    "/CLAUDE.md",
+    "/docs",
+    "/tools",
+]
 
 [features]
 default = ["ca"]
