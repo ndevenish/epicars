@@ -264,7 +264,7 @@ A failing test establishes the bug. Tick each item only after the fix passes.
 - [x] **1A.4 Retain partially read frames.** Keep framing state across monitor wakeups.
   *Done when* an Echo split across a monitor update still gets its reply on that circuit.
   Preserve the existing whole-frame test. Extend coverage to payload splits in 3.8.
-- [ ] **1A.5 Fix the `GR` and `CTRL` layout for floats and doubles.** Two bytes of padding are
+- [x] **1A.5 Fix the `GR` and `CTRL` layout for floats and doubles.** Two bytes of padding are
   missing between the precision and the units. `GR_FLOAT` has them before the value instead.
   `libca` reads every limit as `nan`, and a value of 2.5 as 0.0.
   *Done when* tests check the bytes of every numeric `GR` and `CTRL` type against the layouts
