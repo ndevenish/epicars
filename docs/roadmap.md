@@ -44,7 +44,7 @@ Known gaps in metadata, addressed by 1A.5 to 1A.7, 2A, 3.7c and 6.3:
 - `Watcher` and `Subscription` give only the value, not its alarm or timestamp.
 - The server ignores the event mask, so every subscriber gets every update.
 
-For the release notes, as there is no changelog until 1C.2:
+For the release notes, as there is no changelog until 1C.3:
 
 - `Client::new()` can take port 5065, or launch `caRepeater`. `ClientBuilder` can prevent this.
 - Several `watch` or `subscribe` calls for a PV share one subscription on the server, and later
@@ -304,8 +304,7 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   - `Client` itself has no documentation. Explain when to use `get`, `subscribe` or `watch`, how
     reconnecting works, what happens to the last value while disconnected, and the time limits.
   - 389 public items have no documentation, including 33 in `src/client/` and 21 in `intercom.rs`.
-    Those come first, with the server. 210 are in `messages`, so decide whether that should be
-    public before documenting it all.
+    Those come first, with the server. 210 are in `messages`, which 1C.2 hides instead.
   - None of the examples say what they are for, except `linear-caget`.
   - Some names are out of date, such as the `epics_cars` link for the CI badge.
 
@@ -313,17 +312,29 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   *Done when* `cargo test` also compiles the README examples, `cargo doc` has no warnings, and
   every public item in the client, server and providers is documented. Turn on `missing_docs` for
   those modules, so that it stays that way.
-- [ ] **1C.2 Add a changelog**, starting from the notes in
+- [ ] **1C.2 Take `messages` out of the public interface.** It is the raw CA protocol, which users
+  should not need or depend on.
+  - Three of its types are needed to write a `Provider`: `Access`, `ErrorCondition` and
+    `MonitorMask`. Export them from `providers`, until 3.7 replaces them.
+  - Mark the module `#[doc(hidden)]`, and say that it can change at any time. Making it private
+    would break `watch-broadcasts`, `linear-caget` and three of the test files, which build raw
+    messages. It can be private to `epicars` once the codecs move to the core in 3.5.
+  - Export the errors that users can receive but not name: `SubscriberRecvError`,
+    `SubscriberTryRecvError` and `CouldNotFindError`.
+
+  *Done when* `messages` is not in the generated documentation, and the `Provider` implementations
+  in the tests do not import from it.
+- [ ] **1C.3 Add a changelog**, starting from the notes in
   [Where things stand](#where-things-stand). Cover everything since 0.1.2, with what has to change in
-  existing code. From then on, add to it with each change instead of to this document.
-- [ ] **1C.3 Tag `0.2.0`** on `main`, without a `v`, like the earlier tags. First check that CI passes,
+  existing code, such as imports from `messages`. From then on, add to it with each change instead of to this document.
+- [ ] **1C.4 Tag `0.2.0`** on `main`, without a `v`, like the earlier tags. First check that CI passes,
   look at the open Dependabot alerts, and run `cargo publish --dry-run`. Publishing to crates.io
   cannot be undone, so that is a separate decision.
   *Done when* the tag is on a commit of `main` where CI passes. Start step 2 after this.
 
 ## Step 2: merge the PVA work so far
 
-- [ ] **2.1 Integrate after tagging 0.2.0 (1C.3).** The [trial merge](roadmap-review.md#integration-findings)
+- [ ] **2.1 Integrate after tagging 0.2.0 (1C.4).** The [trial merge](roadmap-review.md#integration-findings)
   compared `78c0d1c` and `dd94601` from `0a1df1d`. Local and remote-tracking PVA refs
   matched then. Check the current tips before integrating. Preserve the client builder,
   repeater and CA feature gates in `src/lib.rs` and `src/utils.rs`. Recheck the automatic
