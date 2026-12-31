@@ -322,10 +322,13 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   - Keep `watch-broadcasts`, which is useful for finding network problems. It only needs to know who
     searched for which names, and which servers sent beacons. Offer that as a small public type, such
     as `BroadcastWatcher` returning `Search` and `Beacon` events, with nothing specific to CA. PVA has
-    the same two, so 4.4 can add them. Also fix these in the example:
-    - It opens port 5065 as shared, which breaks other clients (1.13). Get beacons from the repeater.
-    - It uses a whole CPU core while waiting.
-    - A bad beacon makes it panic.
+    the same two, so 4.4 can add them.
+    - It must work with a CA repeater. Today it opens port 5065 as shared, so it stops with an error
+      if a repeater is running, and otherwise breaks other clients (1.13). Register with the repeater
+      for beacons, with the same `RepeaterMode` choices as the `Client`.
+    - A repeater only passes on beacons, so searches still need port 5064. Share that with any server
+      on the same host, and check that the server still gets every search.
+    - Fix the example using a whole CPU core while waiting, and panicking on a bad beacon.
   - Move `connection_tests.rs` and `unresponsive_tests.rs` into `src/`, as they use raw messages to
     imitate servers. `repeater_tests.rs` must stay in `tests/`, as it runs the repeater program, so
     write out the bytes of the few messages that it needs.
@@ -336,7 +339,8 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   examples and the public module can stay for 0.2.0 if needed, but deal with them before step 3. In that case,
   say in the changelog that `messages` will become private. Export the types and errors either way.
   *Done when* the module is private, all of the existing tests still run and pass,
-  `watch-broadcasts` shows searches and beacons with a repeater already running, and the
+  `watch-broadcasts` shows searches and beacons whether `caRepeater`, our repeater or neither was
+  already running, without stopping other clients from getting beacons, and the
   `Provider` example in the documentation only uses exported types.
 - [ ] **1C.3 Add a changelog**, starting from the notes in
   [Where things stand](#where-things-stand). Cover everything since 0.1.2, with what has to change in
@@ -364,6 +368,12 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   implies CA. Add independent CA and PVA builds when 3.7 removes that dependency.
   *Done when* the combined tree passes these checks, including all the 1A tests in
   both test configurations. Merge that tree before starting 2A.
+- [ ] **2.4 Keep `pva` private**, as part of the same merge. It is public on the branch, but like
+  `messages` (1C.2) it is the raw protocol, which users should not depend on. `value` stays public.
+  Nothing uses the module until step 4, so allow dead code and unused imports in it until then. Six
+  documentation examples import from it, so turn those into unit tests. Clippy also checks the names
+  of private methods more strictly, and objects to two that start with `from_`.
+  *Done when* the module is private, and 2.3 still passes with none of those examples lost.
 
 ## Step 2A: metadata and alarms over CA
 
