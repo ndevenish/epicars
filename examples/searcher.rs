@@ -1,3 +1,4 @@
+//! Find the address of the server that has each PV, without connecting to it
 use clap::Parser;
 use epicars::client::Searcher;
 use std::time::Duration;

@@ -35,6 +35,15 @@ Known gaps in the client:
   subscription to it stays `Connecting`.
 - A dropped `Watcher` or `Subscription` for a PV that is never found carries on being searched for.
 - Waiting for a write to complete has no time limit. This is deliberate, see 1.12.
+- `ClientBuilder::search_port`, and the port given to `Client::new_with`, have no effect: the
+  `Searcher` never uses it.
+
+Known gaps in the server:
+
+- If `Provider::read_value` fails for a PV that a client is already using, then its circuit panics,
+  which disconnects the client.
+- `Provider::cancel_monitor_value` is not called when a client disconnects or closes a channel, only
+  when it unsubscribes.
 
 Known gaps in metadata, addressed by 1A.5 to 1A.7, 2A, 3.7c and 6.3:
 
@@ -318,7 +327,9 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
 1B first.
 
 - [ ] **1C.1 Go through the documentation, now that there is a client.** It was mostly written when
-  this was only a server. At the time of writing:
+  this was only a server. The first part is done: the README and crate examples, `Client`,
+  `ClientBuilder`, an example `Provider`, and what each example program is for. The other public
+  items and `missing_docs` remain. Before that:
   - The server example in `src/lib.rs` never starts the server, because it lacks an `.await`.
   - The README server example does not compile: `store()` takes a value, not a reference.
   - The README has no client example, and its introduction only describes a server.

@@ -1,3 +1,5 @@
+//! Interface between rust code and other CA servers, starting with [`Client`]
+
 mod broadcasts;
 #[allow(clippy::module_inception)]
 mod client;

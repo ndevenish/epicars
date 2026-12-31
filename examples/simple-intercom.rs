@@ -1,3 +1,4 @@
+//! Serve a few PVs, one of which counts up, and show what clients do with them
 #![warn(clippy::indexing_slicing)]
 
 use std::{collections::HashMap, time::Duration};

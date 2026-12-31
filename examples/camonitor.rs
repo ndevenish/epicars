@@ -1,3 +1,4 @@
+//! Show every update to a PV, and whether it is connected, like `camonitor` from epics-base
 use std::time::Duration;
 
 use clap::Parser;

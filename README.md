@@ -2,10 +2,11 @@
 
 [![Crates.io](https://img.shields.io/crates/v/epicars.svg)](https://crates.io/crates/epicars)
 [![Docs.rs](https://docs.rs/epicars/badge.svg)](https://docs.rs/epicars)
-[![CI](https://github.com/ndevenish/epicars/actions/workflows/rust.yml/badge.svg)](https://github.com/ndevenish/epics_cars/actions)
+[![CI](https://github.com/ndevenish/epicars/actions/workflows/rust.yml/badge.svg)](https://github.com/ndevenish/epicars/actions)
 [![License](https://img.shields.io/crates/l/epicars)](https://crates.io/crates/epicars)
 
-Rust implementation of EPICS CA protocol and basic variable access layers.
+Rust implementation of EPICS CA protocol and basic variable access layers, with
+both a server and a client.
 
 This crate is a pure-rust implementation of the [EPICS CA protocol]. It does not
 depend on the C-based [epics-base] project at all.
@@ -26,6 +27,7 @@ EPICArs approaches the problem by separating:
 - Data transfer Representation ("DBR" types)
 - A Server that manages connection lifecycles and protocols
 - `Provider` - a trait that the Server uses to talk to values in your application.
+- A `Client` that finds, reads, writes and subscribes to PVs on other CA servers.
 
 Basic example (but fully functional) providers are included:
 
@@ -33,29 +35,55 @@ Basic example (but fully functional) providers are included:
   data as a natively mapped data type. The access objects can be cloned and
   passed across thread boundaries, and retain access to the same data.
 
-### Example
+### Example Server
 
 Here is an example of exposing a basic single `i32` via the `IntercomProvider`.
 You can run this and then `caget NUMERIC_VALUE` or `caput NUMERIC_VALUE <new_value>`
 from anywhere inside the same broadcast network:
 
-```rust
+```rust,no_run
 use epicars::{ServerBuilder, providers::IntercomProvider};
 
 #[tokio::main]
 async fn main() {
     let mut provider = IntercomProvider::new();
-    let mut value = provider.add_pv("NUMERIC_VALUE", 42i32).unwrap();
+    let value = provider.add_pv("NUMERIC_VALUE", 42i32).unwrap();
     let _server = ServerBuilder::new(provider).start().await.unwrap();
     loop {
-        value.store(&(value.load() + 1));
+        value.store(value.load() + 1);
         println!("Value is now: {}", value.load());
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     }
 }
 ```
 
-There are more examples in the `example/` folder of the repository.
+### Example Client
+
+Here is an example of reading, writing and subscribing to a single PV via the `Client`.
+You can run this at the same time as the server example above, from anywhere inside the
+same broadcast network. Note that it writes to the PV:
+
+```rust,no_run
+use epicars::Client;
+
+#[tokio::main]
+async fn main() {
+    let client = Client::new().await.unwrap();
+
+    // Read and write once
+    let value: i32 = client.get("NUMERIC_VALUE").await.unwrap();
+    println!("Value was: {value}");
+    client.put("NUMERIC_VALUE", 100).await.unwrap();
+
+    // Receive the current value, and then every update
+    let mut updates = client.subscribe::<i32>("NUMERIC_VALUE");
+    while let Ok(value) = updates.recv().await {
+        println!("Value is now: {value}");
+    }
+}
+```
+
+There are more examples in the [`examples/`](examples) folder of the repository.
 
 ### Current Status of crate
 
@@ -66,8 +94,8 @@ What is currently present:
   e.g. `i8` as an `i32` and this will automatically convert. You can also do the
   inverse, and this will work as long as the data are representable as the target
   type without loss.
-- Because of the `Provider` trait, it's reasonable simple to run the server
-  asynchronously (currently required, and using tokio) but still allow access the
+- Because of the `Provider` trait, it's reasonably simple to run the server
+  asynchronously (currently required, and using tokio) but still allow access to
   the current values synchronously. The built-in example providers do this.
 - Mapping Rust `String` to CA `CHAR` arrays back and forth.
 - A `Client`, to find, read, write and subscribe to PVs on other CA servers and IOCs.
@@ -82,13 +110,14 @@ What this doesn't do (yet):
 - Match exact behaviours of epics-base in terms of translation, error handling, and
   what it allows. This requires careful study of the EPICS code, and the building of
   an exhaustive test suite - this has not yet become a priority, but it may just be
-  left as "good enough" until PVAccess becomes common eough that we don't need the
+  left as "good enough" until PVAccess becomes common enough that we don't need the
   CA interface any more.
-- Completely implement data types. Notably, `ENUM` types are not well handled, there
-  is no way to set what is sent for the `CTRL` and `GR` data categories, and some of
-  the precise behaviour of `STR` have yet to be nailed down. These will be tackled when the use cases are
-  better understood.
-- Work at all without tokio. There are ambition to make this flexible over
+- Set alarms or metadata. Every PV reports that it has no alarm, and clients that ask for
+  units, precision or limits (the `GR` and `CTRL` data categories) get defaults.
+- Completely implement data types. Notably, `ENUM` types are not well handled, and some of
+  the precise behaviour of `STR` have yet to be nailed down. These will be tackled when the
+  use cases are better understood.
+- Work at all without tokio. There are ambitions to make this flexible over
   async runtime, specifically [Embassy] for embedded usage, but the only evidence
   of this so far is lightly in some of the design decisions.
 
