@@ -23,8 +23,8 @@ CA failures, and testing with the EPICS client library then found that metadata 
 broken (1A.5 to 1A.7). **Step 1A is next.** Then release 0.2.0 in Step 1C, before anything is
 reorganised. Merge `claude_pva` in Step 2 once the regressions from 1A pass on both main and the
 proposed integration. Then add metadata and alarms over CA in
-Step 2A, before extracting the shared core in Step 3. Step 1B can run in parallel
-and must pass before release.
+Step 2A, and a derive macro for whole devices in Step 2B, before extracting the shared core in
+Step 3. Step 1B can run in parallel and must pass before release.
 
 The review records the original evidence. Track implementation status here and use
 the PVA plan for wire details. Its original server-only estimate does not cover this
@@ -80,7 +80,7 @@ cargo check -p epicars-core --target thumbv8m.main-none-eabihf
 | Decision | Reason |
 |---|---|
 | Protocol logic goes in a `no_std` + `alloc` core that does no I/O: bytes and the time go in, bytes and events come out. tokio and Embassy are thin drivers over it | One implementation of each protocol, testable without a network. A network abstraction such as `edge-nal` would not remove the tokio channels from `Provider` |
-| Three crates in one workspace: `epicars-core`, `epicars` (tokio, today's public API), `epicars-embassy` | Desktop users see no new dependencies or features |
+| Three crates in one workspace: `epicars-core`, `epicars` (tokio, today's public API), `epicars-embassy` | Desktop users see no new dependencies or features. `epicars-derive` (2B) is a fourth, as macros need their own crate, but is optional |
 | Connection state is a separate handle, not part of the watched value | `Watcher::changed()` keeps its meaning, and both can be awaited in one `select!` |
 | Publish the new value first, then `Connected` | `Connected` then always means the value is fresh |
 | The core owns subscription lifetimes and bounds queued updates | Replaces two tokio channels, `SubscriberId` and `cancel_monitor_value`, on every platform |
@@ -399,6 +399,9 @@ Until 3.7c, every subscriber still gets every update, whatever its event mask.
   - Accept writes of a choice's name, or of its number, either as a number or as text. Refuse
     anything else. Now `convert_to` refuses every number, and `parse_into` reaches a `todo!()`.
   - Both need the choices, which `DbrValue` does not have, so convert where `Meta` is available.
+  - Let an application use its own Rust enum as the type of a PV, with the choices coming from a
+    trait that it implements, which 2B.4 can derive. `build_pv` must not need `Default` for this, as
+    it does now without using it.
 
   Let the application change limits while running, such as `set_alarm_limits(5.0, 90.0)`. This is a
   property change (3.7c), and works out any automatic alarm again (3.7d). Clients cannot change
@@ -407,7 +410,7 @@ Until 3.7c, every subscriber still gets every update, whatever its event mask.
   *Done when* `libca` reads back everything that CA can carry, for each numeric type and enums, and
   a monitor for a `CTRL` type sees a limit change without the value being written. For an enum, it
   also reads and monitors the name as a string, writes by name and by number, and gets an error for
-  a name or number that is not a choice.
+  a name or number that is not a choice. `Intercom` loads and stores an application's own enum.
 - [ ] **2A.2 Let the application set alarms**: `store_with_alarm(value, alarm)` updates both at
   once, and `set_alarm(alarm)` changes only the alarm. An alarm stays until the application changes
   it: a plain `store()`, or a write from a client, keeps it. Document this, as EPICS records differ
@@ -417,6 +420,84 @@ Until 3.7c, every subscriber still gets every update, whatever its event mask.
   *Done when* a CA monitor sees an alarm raised, kept across a plain `store()` and a client's
   write, and cleared, without needing the value to change, and
   `store_with_alarm` never shows the new value with the old alarm.
+- [ ] **2A.3 Add several PVs together, or none of them.** Now, if the third of five names is taken,
+  the first two stay, and there is no way to remove them. Check every name, including each `_RBV`,
+  before adding any, under one lock because clones of a provider share their PVs. Make
+  `PVAlreadyExists` say which name was taken, and implement `Error`. 2B needs this, but it is useful
+  without it.
+  *Done when* a clash on any one of several PVs adds none of them, and the error names it.
+
+## Step 2B: devices from structs
+
+Turn a struct into a set of PVs, one for each field. This waits for 2A because the most useful
+options are the ones that it adds, and their names are not settled until then. It does not depend on
+step 3.
+
+```rust
+#[derive(Device, Default)]
+struct Motor {
+    #[pv(name = "VAL", rbv)]
+    setpoint: f64,
+    #[pv(read_only)] // For clients. The application can always store
+    moving: bool,
+}
+
+// Alongside other PVs, or other devices
+let motor = Motor::default().add_to(&mut provider, "BL01:X:")?;
+motor.moving.store(true);
+let now: Motor = motor.load();
+
+// Or as everything that a server provides
+let motor = Motor::default().into_provider("BL01:X:")?;
+let server = ServerBuilder::new(motor.clone()).start().await?;
+```
+
+A derive cannot change the struct, so it generates another, `MotorPvs`, with an `Intercom` for each
+field. The original gives the initial values, and is what `load()` returns. That reads one PV at a
+time, so a write can land between two of them. The struct cannot be the provider itself, because the
+server clones its provider for each client, and each would then have its own values.
+
+A prototype of `add_to`, with nesting and the options that `PVBuilder` has now, gave the same results
+on `main` and `claude_pva` without changes. To stay compatible with later steps:
+
+- The generated code only uses `PVBuilder`, `Intercom`, 2A.3 and the `Device` trait. It never names
+  `DbrValue`, `Dbr` or `Provider`, which 3.7 changes. The `Provider` for `into_provider` is an ordinary
+  type in `epicars`, so 3.7 only has to update it once.
+- The generated code works without `std`, and the path to the crate can be changed, as
+  `IntercomProvider` moves to the core and Embassy users will not have `epicars`.
+- One struct is many PVs. Serving a struct as a single PVA structure (PVA plan 3.5) is a different
+  thing, so needs a derive with another name.
+
+Items:
+
+- [ ] **2B.1 `Device` and `add_to`**, in a new crate, `epicars-derive`, which `epicars` exports behind
+  an optional `derive` feature. This creates the workspace that 3.1 adds to. The prefix is given
+  when adding, so that one struct can be used for several devices. A field's PV is its name in
+  capitals unless `name` says otherwise. Fields can be other devices, with `nested`, and their names
+  add to the prefix. Use 2A.3, so that a clash adds nothing, including from nested devices.
+  Refuse two fields with the same name when compiling, including each `_RBV`. For a type that cannot
+  be a PV, point at the field, and list the types that can. The prototype gave three long errors
+  that pointed at the derive.
+  *Done when* tests cover each of these, including the compile errors, and clients can read, write
+  and monitor the fields of two devices made from the same struct.
+- [ ] **2B.2 `into_provider`**, which returns something like `Served<Motor>`: a provider with only this
+  device, that also gives access to the fields of `MotorPvs`. Its clones share the same values.
+  `Provider` needs `Default` until 3.7, so this has to as well.
+  *Done when* two clients of a server see each other's writes and the application's.
+- [ ] **2B.3 Options for everything on `PVBuilder`**, including the metadata from 2A.1, with the same
+  names as its methods.
+  *Done when* each gives the same result as calling the method.
+- [ ] **2B.4 Derive the enum trait from 2A.1**, with the choices named after the variants unless told
+  otherwise. Refuse more than 16 choices, or a name over 25 bytes, when compiling, as CA cannot send
+  them.
+  *Done when* a `Device` with such a field passes the enum checks in 2A.1.
+
+Left for later:
+
+- **Acting on writes from clients.** `subscribe()` also reports the application's own stores, and
+  nothing can refuse a write. Devices will want both, but this belongs in `Intercom`, so that it also
+  works without the macro. Decide it with 3.7, which changes how writes reach a provider.
+- **Using the same struct as a client**, to connect to a remote device. This needs step 6.
 
 ## Step 3: the `no_std` core
 
@@ -424,7 +505,7 @@ Keep desktop behaviour covered by the existing suite throughout. The contracts b
 are requirements. The Rust signatures and appendix prototype are proposals. Refine them
 against the tests and memory measurements.
 
-- [ ] **3.1 Create the workspace and `epicars-core`**, with these features: `std`, `ca`,
+- [ ] **3.1 Add `epicars-core` to the workspace** from 2B.1, with these features: `std`, `ca`,
   `pva`, and `log` / `defmt` / `tracing` for logging. Add the `thumbv6m` and `thumbv8m.main`
   checks to CI in this commit, so nothing after it can regress.
 - [ ] **3.2 Platform module.** `Arc`, `Weak`, `AtomicU64` and a `Lock` with a closure-based
