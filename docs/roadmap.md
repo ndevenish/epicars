@@ -304,26 +304,29 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   - `Client` itself has no documentation. Explain when to use `get`, `subscribe` or `watch`, how
     reconnecting works, what happens to the last value while disconnected, and the time limits.
   - 389 public items have no documentation, including 33 in `src/client/` and 21 in `intercom.rs`.
-    Those come first, with the server. 210 are in `messages`, which 1C.2 hides instead.
-  - None of the examples say what they are for, except `linear-caget`.
+    Those come first, with the server. 210 are in `messages`, which 1C.2 makes private.
+  - None of the examples that we are keeping (1C.2) say what they are for.
+  - There is no example of writing a `Provider`.
   - Some names are out of date, such as the `epics_cars` link for the CI badge.
 
   Say what does not work yet, including that alarms and metadata cannot be set until 2A.
   *Done when* `cargo test` also compiles the README examples, `cargo doc` has no warnings, and
   every public item in the client, server and providers is documented. Turn on `missing_docs` for
   those modules, so that it stays that way.
-- [ ] **1C.2 Take `messages` out of the public interface.** It is the raw CA protocol, which users
-  should not need or depend on.
+- [ ] **1C.2 Make `messages` private.** It is the raw CA protocol, which users should not need or
+  depend on.
   - Three of its types are needed to write a `Provider`: `Access`, `ErrorCondition` and
     `MonitorMask`. Export them from `providers`, until 3.7 replaces them.
-  - Mark the module `#[doc(hidden)]`, and say that it can change at any time. Making it private
-    would break `watch-broadcasts`, `linear-caget` and three of the test files, which build raw
-    messages. It can be private to `epicars` once the codecs move to the core in 3.5.
+  - Remove the `linear-caget` and `watch-broadcasts` examples, which build and parse raw messages.
+    Examples should show the `Client` and server, so that they can work for PVA as well as CA.
+  - Move `connection_tests.rs` and `unresponsive_tests.rs` into `src/`, as they use raw messages to
+    imitate servers. `repeater_tests.rs` must stay in `tests/`, as it runs the repeater program, so
+    write out the bytes of the few messages that it needs.
   - Export the errors that users can receive but not name: `SubscriberRecvError`,
     `SubscriberTryRecvError` and `CouldNotFindError`.
 
-  *Done when* `messages` is not in the generated documentation, and the `Provider` implementations
-  in the tests do not import from it.
+  *Done when* the module is private, all of the existing tests still run and pass, and the
+  `Provider` example in the documentation only uses exported types.
 - [ ] **1C.3 Add a changelog**, starting from the notes in
   [Where things stand](#where-things-stand). Cover everything since 0.1.2, with what has to change in
   existing code, such as imports from `messages`. From then on, add to it with each change instead of to this document.
