@@ -1032,10 +1032,9 @@ impl<L: Provider> ServerBuilder<L> {
     }
     /// Also stop the server when this is cancelled
     ///
-    /// This works both ways: stopping the server, or dropping its [`ServerHandle`], cancels the
-    /// token. Use a [child token](CancellationToken::child_token) to avoid that.
+    /// Stopping the server does not cancel this, so it can be shared with other things.
     pub fn cancellation_token(mut self, cancel: CancellationToken) -> ServerBuilder<L> {
-        self.cancellation_token = cancel;
+        self.cancellation_token = cancel.child_token();
         self
     }
 
