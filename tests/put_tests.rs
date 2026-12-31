@@ -198,3 +198,37 @@ async fn a_string_written_to_an_i8_array_is_a_number() {
     assert!(result.is_err());
     assert_eq!(pv.load(), vec![65]);
 }
+
+/// Otherwise the client has made the application panic, the next time that it loads the value
+#[tokio::test]
+async fn values_that_the_application_cannot_load_are_refused() {
+    let mut recorder = Recorder::default();
+    let text = recorder.inner.add_pv("TEXT", "start".to_string()).unwrap();
+    let number = recorder.inner.add_pv("N", 1i32).unwrap();
+    let bytes = recorder.inner.add_pv("BYTES", vec![1i8]).unwrap();
+    let (client, _server) = connected_client_server(recorder).await;
+
+    // "°C" in Latin-1, which is not valid UTF-8
+    let latin1 = vec![0xB0u8 as i8, b'C' as i8];
+    let result = put(&client, "TEXT", latin1.clone()).await;
+    assert_eq!(text.load(), "start");
+    assert!(result.is_err());
+    // There is no number in an empty array
+    let result = put(&client, "N", Vec::<i32>::new()).await;
+    assert_eq!(number.load(), 1);
+    assert!(result.is_err());
+
+    // Both are fine where the application can load them
+    put(&client, "BYTES", latin1.clone()).await.unwrap();
+    assert_eq!(bytes.load(), latin1);
+    put(&client, "BYTES", Vec::<i8>::new()).await.unwrap();
+    assert_eq!(bytes.load(), Vec::<i8>::new());
+    put(
+        &client,
+        "TEXT",
+        "°C".bytes().map(|b| b as i8).collect::<Vec<_>>(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text.load(), "°C");
+}
