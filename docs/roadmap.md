@@ -458,6 +458,12 @@ pipeline flow control. Keep only sanitized capture fixtures in Git.
 - [ ] **4.2 Normative types** (1.10), checked against the captures. Fill in `alarm`, `display`,
   `control` and `valueAlarm` from 3.7a and 3.7b, and the enum choices in `NTEnum`.
 - [ ] **4.3 Server circuit** (2.5 to 2.11), implementing `Circuit` from 3.8.
+  A PUT can only write `value`, or `value.index` for an enum. Ignore any other fields sent with it,
+  as some clients send back the whole structure. If it does not include `value`, return an error
+  and change nothing. Alarms and metadata belong to the application (3.7a, 3.7b). An IOC has the
+  same limits, but reports success for a write to a single PV that leaves out `value`.
+  *Done when* tests cover a PUT of the value alone, the value with an alarm, an alarm alone, and an
+  enum's index and choices, and none of them changes the alarm, metadata or choices.
 - [ ] **4.4 tokio driver** (2.1 to 2.4, 2.12), sharing code with the CA one.
 - [ ] **4.5 Interop.** Run `pvget`, `pvput`, `pvmonitor`, `pvinfo` and `pvlist`, and the
   pvxs equivalents, against the example server.
@@ -526,6 +532,7 @@ The CA client moves first, so that the PVA client is written once, in the final 
 | 1.9, framing | In the core, not built on `tokio-util` | 4.1 |
 | 0.3, 1.10, metadata | Adds `valueAlarm`, and a way for applications to set metadata and alarms. The CA `GR` and `CTRL` fixes come first | 1A.5, 3.7a, 3.7b |
 | 1.10, normative types | Checked against captures; `pvget` needs the server | 4.2 |
+| 2.8, PUT | Only writes `value`, and is refused without it | 4.3 |
 | 2.9, all fields marked as changed | Only the ones that changed | 3.7c |
 | 2.1, 2.6, server | On the core's `Circuit`, not a copy of the tokio loop | 4.3 |
 | 2.6, two-channel pull model | Replaced by `Monitor`. The reason for it still holds: the server decides when to read | 3.6 |
