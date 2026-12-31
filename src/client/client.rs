@@ -27,7 +27,7 @@ use tracing::{debug, debug_span, error, trace, warn};
 
 use crate::{
     client::{
-        RepeaterMode, Searcher, SearcherBuilder, Subscription, Watcher,
+        PutValue, RepeaterMode, Searcher, SearcherBuilder, Subscription, Watcher,
         repeater::RepeaterKeeper,
         searcher::CouldNotFindError,
         subscription::{PvSenders, SubscriptionKeeper},
@@ -62,7 +62,7 @@ enum CircuitRequest {
     Write {
         channel: u32,
         reply: oneshot::Sender<Result<(), ClientError>>,
-        value: DbrValue,
+        value: PutValue,
         notify: bool,
     },
     /// Start a subscription to a PV on the server
@@ -275,7 +275,7 @@ impl Circuit {
         read_rx
     }
 
-    async fn write_pv(&self, name: &str, value: impl Into<DbrValue>) -> Result<(), ClientError> {
+    async fn write_pv(&self, name: &str, value: impl Into<PutValue>) -> Result<(), ClientError> {
         let channel = self.get_channel(name.to_owned()).await?;
         if matches!(channel.permissions, Access::None | Access::Read) {
             return Err(ClientError::ChannelReadOnly);
@@ -316,7 +316,7 @@ impl Circuit {
     fn write_spawn(
         &self,
         name: &str,
-        value: DbrValue,
+        value: PutValue,
     ) -> oneshot::Receiver<Result<(), ClientError>> {
         let (write_tx, write_rx) = oneshot::channel();
         let name = name.to_string();
@@ -662,6 +662,10 @@ impl CircuitInternal {
                     return Vec::new();
                 };
                 let _span = debug_span!("handle_request", cid = cid).entered();
+                let Some(value) = value.for_type(channel.native_type.unwrap()) else {
+                    let _ = reply.send(Err(ClientError::StringTooLong));
+                    return Vec::new();
+                };
                 let ioid = wrapping_inplace_add(&mut self.next_ioid);
                 debug!(
                     "Sending write request {ioid} for channel {cid} ({})",
@@ -1078,7 +1082,7 @@ impl RequestInfo for ReadRequest {
 #[derive(Debug)]
 struct WriteRequest {
     name: String,
-    value: DbrValue,
+    value: PutValue,
     response: oneshot::Sender<Result<(), PutError>>,
     ioid: Option<Ioid>,
 }
@@ -1248,6 +1252,7 @@ impl Requests<WriteRequest> {
         if let Some(req) = self.dispatched.remove(&ioid) {
             let dbr = result.map_err(|e| match e {
                 ClientError::TimedOut => PutError::TimedOut,
+                ClientError::StringTooLong => PutError::StringTooLong,
                 _ => PutError::InternalClientError,
             });
             let _ = req.response.send(dbr);
@@ -1849,6 +1854,7 @@ impl From<CouldNotFindError> for GetError {
 }
 
 #[derive(thiserror::Error, Debug, Clone)]
+#[non_exhaustive]
 pub enum PutError {
     #[error("The internal client has closed")]
     Closed,
@@ -1858,6 +1864,8 @@ pub enum PutError {
     TimedOut,
     #[error("Internal client error")]
     InternalClientError,
+    #[error("The string is too long to write: the limit is 39 bytes")]
+    StringTooLong,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -1878,7 +1886,7 @@ enum ClientRequest {
     /// Write a value to a PV, once
     Put {
         name: String,
-        value: DbrValue,
+        value: PutValue,
         result: oneshot::Sender<Result<(), PutError>>,
     },
     /// Request a subscription.
@@ -1946,6 +1954,8 @@ pub enum ClientError {
     ServerError(ErrorCondition),
     #[error["Write to PV failed, code: {0}"]]
     WriteFailed(u32),
+    #[error("The string is too long to write")]
+    StringTooLong,
 }
 
 /// Settings for a [`Client`], for when the defaults are not suitable
@@ -2103,7 +2113,9 @@ impl Client {
     /// take a long time. For example, a motor might only complete once it has
     /// finished moving. Use [`tokio::time::timeout`] if you want a limit.
     /// Giving up waiting does not undo the write.
-    pub async fn put(&self, name: &str, value: impl Into<DbrValue>) -> Result<(), PutError> {
+    ///
+    /// What is sent for text depends on the type of the PV, see [`PutValue`].
+    pub async fn put(&self, name: &str, value: impl Into<PutValue>) -> Result<(), PutError> {
         let (tx, rx) = oneshot::channel();
         self.internal_requests
             .send(ClientRequest::Put {
