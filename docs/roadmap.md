@@ -325,6 +325,9 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   - Export the errors that users can receive but not name: `SubscriberRecvError`,
     `SubscriberTryRecvError` and `CouldNotFindError`.
 
+  Best done in 0.2.0, which already breaks existing code, but do not hold up the release for it. The
+  examples and the public module can stay for 0.2.0 if needed, and go before step 3. In that case,
+  say in the changelog that `messages` will become private. Export the types and errors either way.
   *Done when* the module is private, all of the existing tests still run and pass, and the
   `Provider` example in the documentation only uses exported types.
 - [ ] **1C.3 Add a changelog**, starting from the notes in
