@@ -20,8 +20,9 @@ Line numbers are for `main` at `0a1df1d`, before step 1, so search for the names
 
 Steps 0 and 1 landed. The [repository review](roadmap-review.md) reproduced four more
 CA failures, and testing with the EPICS client library then found that metadata requests are
-broken (1A.5 to 1A.7). **Step 1A is next.** Merge `claude_pva` in Step 2 once those regressions
-pass on both main and the proposed integration. Then add metadata and alarms over CA in
+broken (1A.5 to 1A.7). **Step 1A is next.** Then release 0.2.0 in Step 1C, before anything is
+reorganised. Merge `claude_pva` in Step 2 once the regressions from 1A pass on both main and the
+proposed integration. Then add metadata and alarms over CA in
 Step 2A, before extracting the shared core in Step 3. Step 1B can run in parallel
 and must pass before release.
 
@@ -43,7 +44,7 @@ Known gaps in metadata, addressed by 1A.5 to 1A.7, 2A, 3.7c and 6.3:
 - `Watcher` and `Subscription` give only the value, not its alarm or timestamp.
 - The server ignores the event mask, so every subscriber gets every update.
 
-For the release notes, as there is no changelog:
+For the release notes, as there is no changelog until 1C.2:
 
 - `Client::new()` can take port 5065, or launch `caRepeater`. `ClientBuilder` can prevent this.
 - Several `watch` or `subscribe` calls for a PV share one subscription on the server, and later
@@ -289,9 +290,40 @@ release. The scripted peers and repeater stand-in remain useful automated tests.
   `may have just appeared`. Verify beacons reach both Rust and C clients and the external
   repeater keeps working after the launching client exits.
 
+## Step 1C: release 0.2.0
+
+A release of the client and repeater, which are not in 0.1.2, before `claude_pva` changes the
+provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0.2.0. Needs 1A and
+1B first.
+
+- [ ] **1C.1 Go through the documentation, now that there is a client.** It was mostly written when
+  this was only a server. At the time of writing:
+  - The server example in `src/lib.rs` never starts the server, because it lacks an `.await`.
+  - The README server example does not compile: `store()` takes a value, not a reference.
+  - The README has no client example, and its introduction only describes a server.
+  - `Client` itself has no documentation. Explain when to use `get`, `subscribe` or `watch`, how
+    reconnecting works, what happens to the last value while disconnected, and the time limits.
+  - 389 public items have no documentation, including 33 in `src/client/` and 21 in `intercom.rs`.
+    Those come first, with the server. 210 are in `messages`, so decide whether that should be
+    public before documenting it all.
+  - None of the examples say what they are for, except `linear-caget`.
+  - Some names are out of date, such as the `epics_cars` link for the CI badge.
+
+  Say what does not work yet, including that alarms and metadata cannot be set until 2A.
+  *Done when* `cargo test` also compiles the README examples, `cargo doc` has no warnings, and
+  every public item in the client, server and providers is documented. Turn on `missing_docs` for
+  those modules, so that it stays that way.
+- [ ] **1C.2 Add a changelog**, starting from the notes in
+  [Where things stand](#where-things-stand). Cover everything since 0.1.2, with what has to change in
+  existing code. From then on, add to it with each change instead of to this document.
+- [ ] **1C.3 Tag `0.2.0`** on `main`, without a `v`, like the earlier tags. First check that CI passes,
+  look at the open Dependabot alerts, and run `cargo publish --dry-run`. Publishing to crates.io
+  cannot be undone, so that is a separate decision.
+  *Done when* the tag is on a commit of `main` where CI passes. Start step 2 after this.
+
 ## Step 2: merge the PVA work so far
 
-- [ ] **2.1 Integrate after Step 1A.** The [trial merge](roadmap-review.md#integration-findings)
+- [ ] **2.1 Integrate after tagging 0.2.0 (1C.3).** The [trial merge](roadmap-review.md#integration-findings)
   compared `78c0d1c` and `dd94601` from `0a1df1d`. Local and remote-tracking PVA refs
   matched then. Check the current tips before integrating. Preserve the client builder,
   repeater and CA feature gates in `src/lib.rs` and `src/utils.rs`. Recheck the automatic
