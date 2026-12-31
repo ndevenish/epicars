@@ -219,6 +219,26 @@ async fn class_name_of_every_type() {
 }
 
 /// Anything over 64 kB needs a different message header
+/// The same as reading a string record from an IOC
+#[tokio::test]
+async fn string_pv_can_be_read_as_string() {
+    let mut provider = IntercomProvider::new();
+    provider.add_pv("S", vec!["first".to_string()]).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    let limit = Duration::from_secs(2);
+
+    let got = tokio::time::timeout(limit, client.get::<String>("S"))
+        .await
+        .expect("get timed out");
+    assert_eq!(got.unwrap(), "first");
+
+    let mut sub = client.subscribe::<String>("S");
+    let update = tokio::time::timeout(limit, sub.recv())
+        .await
+        .expect("monitor timed out");
+    assert_eq!(update.unwrap(), "first");
+}
+
 #[tokio::test]
 async fn test_large_array() {
     let values: Vec<i32> = (0..100_000).collect();
