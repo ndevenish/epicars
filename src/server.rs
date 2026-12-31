@@ -479,9 +479,13 @@ impl<L: Provider> Circuit<L> {
             return;
         };
         debug!("{id}: Starting circuit with {:?}", stream.peer_addr());
-        let client_version = Circuit::<L>::do_version_exchange(&mut stream)
-            .await
-            .unwrap();
+        let client_version = match Circuit::<L>::do_version_exchange(&mut stream).await {
+            Ok(version) => version,
+            Err(e) => {
+                debug!("{id}: Closing circuit, as did not get a client version: {e:?}");
+                return;
+            }
+        };
         // Client version is the bare minimum we need to establish a valid circuit
         debug!("{id}: Got client version: {client_version}");
         let _ = lifecycle.send(ServerEvent::CircuitOpened {
@@ -510,8 +514,9 @@ impl<L: Provider> Circuit<L> {
         let (incoming, mut stream) = stream.into_split();
         let mut incoming = FramedRead::new(incoming, RawMessageDecoder);
 
-        // Now, everything else is based on responding to events
-        loop {
+        // Now, everything else is based on responding to events. Always leave this by breaking,
+        // even if the connection has failed, so that the subscriptions get cancelled.
+        'circuit: loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 pv_name = monitor_updates.recv() => match pv_name {
@@ -523,7 +528,10 @@ impl<L: Provider> Circuit<L> {
                         }
                         for msg in circuit.take_monitor_updates() {
                             debug!("{id}: Writing subscription update: {msg:?}");
-                            stream.write_all(&msg.as_bytes()).await.unwrap()
+                            if let Err(e) = stream.write_all(&msg.as_bytes()).await {
+                                debug!("{id}: Lost connection whilst sending an update: {e}");
+                                break 'circuit;
+                            }
                         }
                     }
                     None => {
@@ -578,7 +586,10 @@ impl<L: Provider> Circuit<L> {
                         Ok(messages) => {
                             for msg in messages {
                                 trace!("Writing response message: {msg:?}");
-                                stream.write_all(&msg.as_bytes()).await.unwrap()
+                                if let Err(e) = stream.write_all(&msg.as_bytes()).await {
+                                    debug!("{id}: Lost connection whilst responding: {e}");
+                                    break 'circuit;
+                                }
                             }
                         }
                         Err(MessageError::UnexpectedMessage(msg)) => {
@@ -596,10 +607,25 @@ impl<L: Provider> Circuit<L> {
 
         // If out here, we are closing the channel
         debug!("{id}: Closing circuit");
+        for (_, channel) in std::mem::take(&mut circuit.channels) {
+            circuit.cancel_subscriptions(channel);
+        }
         let _ = stream.shutdown().await;
         let _ = circuit
             .lifecycle_events
             .send(ServerEvent::CircuitClose { id });
+    }
+
+    /// Tell the provider that nobody is listening to a channel that has closed
+    fn cancel_subscriptions(&mut self, channel: Channel) {
+        for subscription in channel.subscriptions {
+            self.library.cancel_monitor_value(
+                &channel.name,
+                subscription.subscriber,
+                subscription.data_type,
+                subscription.data_count,
+            );
+        }
     }
 
     /// Collect everything that is waiting to be sent, for every subscription.
@@ -763,7 +789,9 @@ impl<L: Provider> Circuit<L> {
             }
             Message::ClearChannel(message) => {
                 debug!("{id}:{}: Request to clear channel", message.server_id);
-                self.channels.remove(&message.server_id);
+                if let Some(channel) = self.channels.remove(&message.server_id) {
+                    self.cancel_subscriptions(channel);
+                }
                 let _ = self.lifecycle_events.send(ServerEvent::ClearChannel {
                     circuit_id: self.id,
                     channel_id: message.server_id,
@@ -992,11 +1020,11 @@ mod tests {
         Provider, ServerBuilder, ServerHandle,
         dbr::{Dbr, DbrType},
         messages::{
-            ClientMessage, ErrorCondition, EventAdd, EventCancel, Message, MessageError,
-            MonitorMask, ReadNotify,
+            ClearChannel, ClientMessage, ErrorCondition, EventAdd, EventCancel, Message,
+            MessageError, MonitorMask, ReadNotify,
         },
         providers::{IntercomProvider, SubscriberId, intercom::Intercom},
-        utils::test::{bare_test_client, test_server},
+        utils::test::{SubscriptionTracker, bare_test_client, test_server},
     };
 
     type ClientItem = Result<ClientMessage, MessageError>;
@@ -1316,5 +1344,97 @@ mod tests {
             // Updates do not need to be read, so still work
             pv.store(1);
         }
+    }
+
+    /// Connect a client, and subscribe to a PV twice using one channel
+    async fn subscribed_client(
+        port: u16,
+    ) -> (
+        impl StreamExt<Item = ClientItem> + SinkExt<Message, Error: std::fmt::Debug> + Unpin,
+        u32,
+    ) {
+        let mut client = bare_test_client(port).await;
+        client.do_handshake().await.unwrap();
+        let server_id = client.create_channel("TEST", 0).await;
+        for subscription_id in 0..2 {
+            let add = EventAdd {
+                data_type: "DBR_INT".parse().unwrap(),
+                data_count: 1,
+                server_id,
+                subscription_id,
+                mask: MonitorMask::default(),
+            };
+            client.send(add.into()).await.unwrap();
+            next_message(&mut client).await;
+        }
+        (client, server_id)
+    }
+
+    #[tokio::test]
+    async fn closing_a_channel_cancels_its_subscriptions() {
+        let mut provider = SubscriptionTracker::default();
+        let _pv = provider.inner.add_pv("TEST", 0i16).unwrap();
+        let server = test_server(provider.clone()).await;
+        let (mut client, server_id) = subscribed_client(server.connection_port()).await;
+        assert_eq!(provider.open().len(), 2);
+
+        let clear = ClearChannel {
+            server_id,
+            client_id: 0,
+        };
+        client.send(Message::ClearChannel(clear)).await.unwrap();
+        provider.wait_until_none_open().await;
+        // The circuit is not affected
+        client.send(Message::Echo).await.unwrap();
+        while !matches!(next_message(&mut client).await, ClientMessage::Echo) {}
+    }
+
+    #[tokio::test]
+    async fn disconnecting_cancels_subscriptions() {
+        let mut provider = SubscriptionTracker::default();
+        let _pv = provider.inner.add_pv("TEST", 0i16).unwrap();
+        let server = test_server(provider.clone()).await;
+        let (client, _) = subscribed_client(server.connection_port()).await;
+        assert_eq!(provider.open().len(), 2);
+        drop(client);
+        provider.wait_until_none_open().await;
+        server.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_the_server_cancels_subscriptions() {
+        let mut provider = SubscriptionTracker::default();
+        let _pv = provider.inner.add_pv("TEST", 0i16).unwrap();
+        let server = test_server(provider.clone()).await;
+        let (_client, _) = subscribed_client(server.connection_port()).await;
+        server.stop().await.unwrap();
+        assert!(provider.open().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failing_to_write_only_closes_the_circuit() {
+        let mut provider = SubscriptionTracker::default();
+        let pv = provider.inner.add_pv("TEST", 0i16).unwrap();
+        let server = test_server(provider.clone()).await;
+        // The server could notice that the client has gone by either reading or writing
+        for i in 0..20 {
+            let (client, _) = subscribed_client(server.connection_port()).await;
+            pv.store(i);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            // It has not read that update, so this resets the connection
+            drop(client);
+            pv.store(i);
+            provider.wait_until_none_open().await;
+        }
+        server.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connecting_without_a_version_is_harmless() {
+        let server = test_server(BlankProvider {}).await;
+        let address = ("127.0.0.1", server.connection_port());
+        drop(tokio::net::TcpStream::connect(address).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.stop().await.unwrap();
     }
 }
