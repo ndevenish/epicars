@@ -18,12 +18,11 @@ Line numbers are for `main` at `0a1df1d`, before step 1, so search for the names
 
 ## Where things stand
 
-Steps 0, 1, 1A and 1B are done. The [repository review](roadmap-review.md) reproduced four more CA
-failures, and testing with the EPICS client library then found that metadata requests are broken
-(1A.5 to 1A.7). **Step 1C is next:** release 0.2.0, before anything is reorganised. Merge
-`claude_pva` in Step 2 once the regressions from 1A pass on both main and the proposed
-integration. Then add metadata and alarms over CA in Step 2A, and a derive macro for whole devices
-in Step 2B, before extracting the shared core in Step 3.
+Steps 0, 1, 1A, 1B and 1C are done, and 0.2.0 was released on 2026-12-31. `main` is now 0.3.0, as
+step 2 changes the provider interface. **Step 2 is next:** merge `claude_pva`, once the regressions
+from 1A pass on both main and the proposed integration. Then add metadata and alarms over CA in
+Step 2A, and a derive macro for whole devices in Step 2B, before extracting the shared core in
+Step 3.
 
 The review records the original evidence. Track implementation status here and use
 the PVA plan for wire details. Its original server-only estimate does not cover this
@@ -300,8 +299,7 @@ interface, but not physical hardware.
 ## Step 1C: release 0.2.0
 
 A release of the client and repeater, which are not in 0.1.2, before `claude_pva` changes the
-provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0.2.0. Needs 1A and
-1B first.
+provider interface and step 3 reorganises the crate. Needs 1A and 1B first.
 
 - [x] **1C.1 Go through the documentation, now that there is a client.** It was mostly written when
   this was only a server.
@@ -340,10 +338,11 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   `Provider` example in the documentation only uses exported types.
 - [x] **1C.3 Add a [changelog](../CHANGELOG.md)**, covering everything since 0.1.2, with what has to
   change in existing code. From now on, add to it with each change instead of to this document.
-- [ ] **1C.4 Tag `0.2.0`** on `main`, without a `v`, like the earlier tags. First check that CI passes,
+- [x] **1C.4 Tag `0.2.0`** on `main`, without a `v`, like the earlier tags. First check that CI passes,
   look at the open Dependabot alerts, put the date in the changelog, and run
   `cargo publish --dry-run`. Publishing to crates.io cannot be undone, so that is a separate decision.
   *Done when* the tag is on a commit of `main` where CI passes. Start step 2 after this.
+  Tagged at `980bd93`, and also published to crates.io.
 
 ## Step 2: merge the PVA work so far
 
