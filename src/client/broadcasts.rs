@@ -88,20 +88,21 @@ impl BroadcastWatcherBuilder {
             }
         }
         let beacons = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        Ok(self.watch(searches, beacons))
+    }
 
+    fn watch(self, searches: Vec<UdpSocket>, beacons: UdpSocket) -> BroadcastWatcher {
         let stop = CancellationToken::new();
         let (events_tx, events) = mpsc::channel(100);
         for socket in searches {
-            let task = watch_searches(socket, events_tx.clone());
-            tokio::spawn(stop.clone().run_until_cancelled_owned(task));
+            spawn_watching(watch_searches(socket, events_tx.clone()), &stop);
         }
         let repeater = RepeaterKeeper::new(self.repeater_mode, self.repeater_port, stop.clone());
-        let task = watch_beacons(beacons, repeater, events_tx);
-        tokio::spawn(stop.clone().run_until_cancelled_owned(task));
-        Ok(BroadcastWatcher {
+        spawn_watching(watch_beacons(beacons, repeater, events_tx), &stop);
+        BroadcastWatcher {
             events,
             _stop: stop.drop_guard(),
-        })
+        }
     }
 }
 
@@ -147,7 +148,8 @@ impl BroadcastWatcher {
 
     /// Wait for the next search or beacon
     ///
-    /// Returns `None` if watching has failed, and there will not be any more.
+    /// Returns `None` if any part of watching has failed, and there will not be any more. All of
+    /// it stops, as otherwise a failure would look the same as nothing being broadcast.
     pub async fn recv(&mut self) -> Option<BroadcastEvent> {
         self.events.recv().await
     }
@@ -168,6 +170,15 @@ fn broadcast_addresses() -> BTreeSet<Ipv4Addr> {
         })
         .chain([Ipv4Addr::BROADCAST])
         .collect()
+}
+
+/// Run part of watching until `stop`, which it also triggers if it ends by itself
+fn spawn_watching(task: impl Future<Output = ()> + Send + 'static, stop: &CancellationToken) {
+    let stop = stop.clone();
+    tokio::spawn(async move {
+        let _stop_others = stop.clone().drop_guard();
+        stop.run_until_cancelled(task).await;
+    });
 }
 
 /// Can we carry on after this? Some platforms report that an earlier send did not arrive
@@ -379,6 +390,37 @@ mod tests {
             for watcher in &mut watchers {
                 assert_eq!(next(watcher).await, expected);
             }
+        }
+    }
+
+    /// A socket that fails to receive, because what it gets is not from an IP address
+    #[cfg(unix)]
+    fn broken_socket() -> UdpSocket {
+        use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+
+        let (socket, other) = UnixDatagram::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        other.send(b"x").unwrap();
+        UdpSocket::from_std(OwnedFd::from(socket).into()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ends_if_any_part_fails() {
+        for beacons_fail in [true, false] {
+            let (search, beacons) = if beacons_fail {
+                (local_socket().await, broken_socket())
+            } else {
+                (broken_socket(), local_socket().await)
+            };
+            let mut watcher = BroadcastWatcherBuilder::new()
+                .repeater_mode(RepeaterMode::RegisterOnly)
+                .repeater_port(unused_port().await)
+                .watch(vec![search, local_socket().await], beacons);
+            let event = timeout(LIMIT, watcher.recv())
+                .await
+                .unwrap_or_else(|_| panic!("did not end, with beacons_fail = {beacons_fail}"));
+            assert_eq!(event, None);
         }
     }
 
