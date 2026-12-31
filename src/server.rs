@@ -515,17 +515,16 @@ impl<L: Provider> Circuit<L> {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 pv_name = monitor_updates.recv() => match pv_name {
-                    Some(pv_name) => match circuit.handle_monitor_update(&pv_name) {
-                        Ok(messages) => {
-                            for msg in messages {
-                                debug!("{id}: Writing subscription update: {msg:?}");
-                                stream.write_all(&msg.as_bytes()).await.unwrap()
-                            }
-                        },
-                        Err(msg) => {
-                            error!("{id} Error: Unexpected Error message {msg:?}");
-                            continue;
-                        },
+                    Some(_) => {
+                        // All of the subscriptions are about to be checked, so that covers
+                        // everything else already in the queue
+                        for _ in 0..monitor_updates.len() {
+                            let _ = monitor_updates.try_recv();
+                        }
+                        for msg in circuit.take_monitor_updates() {
+                            debug!("{id}: Writing subscription update: {msg:?}");
+                            stream.write_all(&msg.as_bytes()).await.unwrap()
+                        }
                     }
                     None => {
                         panic!("Update monitor got all endpoints closed");
@@ -603,26 +602,23 @@ impl<L: Provider> Circuit<L> {
             .send(ServerEvent::CircuitClose { id });
     }
 
-    fn handle_monitor_update(&mut self, pv_name: &str) -> Result<Vec<Message>, MessageError> {
-        let id = self.id;
+    /// Collect everything that is waiting to be sent, for every subscription.
+    ///
+    /// This does not only look at the PV named in the notification, because all of the PVs
+    /// on this circuit share one queue. If a busy PV fills it, then notifications for the
+    /// others are lost, and this is the only way to find out that they have changed.
+    fn take_monitor_updates(&mut self) -> Vec<Message> {
         let mut response = Vec::new();
-        let mut found = false;
-        for c in self.channels.values_mut().filter(|v| v.name == pv_name) {
-            found = true;
-            debug!(
-                "{id}: {}: Got update notification for PV {}",
-                c.server_id, c.name
-            );
+        for c in self.channels.values_mut() {
             for subscription in c.subscriptions.iter_mut() {
-                // Every subscription sends its own trigger, so an earlier one may already
-                // have emptied this receiver. Only take what is queued: waiting here would
+                // Most of these will be empty. Only take what is queued: waiting here would
                 // stop the circuit from servicing anything else.
                 for _ in 0..subscription.receiver.len() {
                     let dbr = match subscription.receiver.try_recv() {
                         Ok(v) => v,
                         Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                         Err(TryRecvError::Lagged(n)) => {
-                            warn!("Dropped {n} update messages on monitor channel {pv_name}");
+                            warn!("Dropped {n} update messages on monitor channel {}", c.name);
                             continue;
                         }
                     };
@@ -641,15 +637,7 @@ impl<L: Provider> Circuit<L> {
                 }
             }
         }
-        if !found {
-            error!(
-                "Could not find pv named {pv_name} in channels: {:?}",
-                self.channels
-            );
-            return Err(MessageError::ErrorResponse(ErrorCondition::Internal));
-        }
-
-        Ok(response)
+        response
     }
 
     async fn handle_message(&mut self, message: Message) -> Result<Vec<Message>, MessageError> {
