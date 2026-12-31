@@ -258,7 +258,7 @@ A failing test establishes the bug. Tick each item only after the fix passes.
 - [x] **1A.2 Deliver prefixed updates.** Do not depend on the name in the notification, as
   the provider's own name has no prefix. *Done when* subscribing to `PRE:A` for a provider exposing
   `A` under `PRE:` returns both the initial value and the next update.
-- [ ] **1A.3 Keep local watchers current.** Retain the latest store even with no receivers.
+- [x] **1A.3 Keep local watchers current.** Retain the latest store even with no receivers.
   *Done when* a first watcher and one created after all others dropped both agree with
   `load()` immediately and report connected.
 - [x] **1A.4 Retain partially read frames.** Keep framing state across monitor wakeups.
