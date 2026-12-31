@@ -1157,10 +1157,14 @@ impl CAMessage for CreateChannelFailure {
 /// What a client is allowed to do with a PV
 #[derive(Debug, Copy, Clone, Default)]
 pub enum Access {
+    /// Neither reading nor writing
     #[default]
     None = 0,
+    /// Only reading, which includes subscribing
     Read = 1,
+    /// Only writing
     Write = 2,
+    /// Both reading and writing
     ReadWrite = 3,
 }
 
@@ -1430,6 +1434,10 @@ impl CAMessage for ClearChannel {
 }
 
 bitflags! {
+    /// Which kinds of change a client wants to be sent when subscribing
+    ///
+    /// The built-in [`IntercomProvider`](crate::providers::IntercomProvider) ignores this, and
+    /// sends every update.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct MonitorMask : u16 {
         /// Value change events are reported. Value changes take into consideration a dead band within which the value changes are not reported.
@@ -1953,69 +1961,139 @@ enum ErrorSeverity {
 }
 
 /// Possible reasons for a request to fail, which are sent to the client
+///
+/// These are the codes that CA defines. The ones most likely to be useful in a
+/// [`Provider`](crate::Provider) are:
+///
+/// - [`UnavailInServ`](Self::UnavailInServ) for a PV that it does not have
+/// - [`NoRdAccess`](Self::NoRdAccess) and [`NoWtAccess`](Self::NoWtAccess) for something that
+///   is not allowed
+/// - [`NoConvert`](Self::NoConvert) for a value of the wrong type
+/// - [`GetFail`](Self::GetFail) and [`PutFail`](Self::PutFail) for anything else
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ErrorCondition {
+    /// Normal successful completion
     Normal = 0,
+    /// Unable to allocate additional dynamic memory
     AllocMem = 6,
+    /// The requested data transfer is greater than available memory or EPICS_CA_MAX_ARRAY_BYTES
     TooLarge = 9,
+    /// User specified timeout on IO operation expired
     Timeout = 10,
+    /// The data type specified is invalid
     BadType = 14,
+    /// Channel Access Internal Failure
     Internal = 17,
+    /// The requested local DB operation failed
     DblClFail = 18,
+    /// Channel read request failed
     GetFail = 19,
+    /// Channel write request failed
     PutFail = 20,
+    /// Invalid element count requested
     BadCount = 22,
+    /// Invalid string
     BadStr = 23,
+    /// Virtual circuit disconnect
     Disconn = 24,
+    /// Request inappropriate within subscription (monitor) update callback
     EvDisallow = 26,
+    /// Bad event subscription (monitor) identifier
     BadMonId = 30,
+    /// Invalid event selection mask
     BadMask = 41,
+    /// IO operations have completed
     IoDone = 42,
+    /// IO operations are in progress
     IoInProgress = 43,
+    /// Invalid synchronous group identifier
     BadSyncGrp = 44,
+    /// Put callback timed out
     PutCbInProg = 45,
+    /// Read access denied
     NoRdAccess = 46,
+    /// Write access denied
     NoWtAccess = 47,
+    /// Requested feature is no longer supported
     Anachronism = 48,
+    /// Empty PV search address list
     NoSearchAddr = 49,
+    /// No reasonable data conversion between client and server types
     NoConvert = 50,
+    /// Invalid channel identifier
     BadChId = 51,
+    /// Invalid function pointer
     BadFuncPtr = 52,
+    /// Thread is already attached to a client context
     IsAttached = 53,
+    /// Not supported by attached service
     UnavailInServ = 54,
+    /// User destroyed channel
     ChanDestroy = 55,
+    /// Invalid channel priority
     BadPriority = 56,
+    /// Preemptive callback not enabled - additional threads may not join context
     NotThreaded = 57,
+    /// Client’s protocol revision does not support transfers exceeding 16k bytes
     Array16kClient = 58,
+    /// Virtual circuit connection sequence aborted
     ConnSeqTmo = 59,
+    /// Virtual circuit unresponsive
     UnrespTmo = 60,
-    // Defunct
+    // Defunct, which means that they are no longer used by CA
+    /// Maximum simultaneous IOC connections exceeded
     MaxIOC = 1,
+    /// Unknown internet host
     UknHost = 2,
+    /// Unknown internet service
     UknServ = 3,
+    /// Unable to allocate a new socket
     Sock = 4,
+    /// Unable to connect to internet host or service
     Conn = 5,
+    /// Unknown IO channel
     UknChan = 7,
+    /// Record field specified inappropriate for channel specified
     UknField = 8,
+    /// Sorry, that feature is planned but not supported at this time
     NoSupport = 11,
+    /// The supplied string is unusually large
     StrToBig = 12,
+    /// The request was ignored because the specified channel is disconnected
     DisconnChid = 13,
+    /// Remote Channel not found
     ChIdNotFnd = 15,
+    /// Unable to locate all user specified channels
     ChIDRetry = 16,
+    /// Channel subscription request failed
     AddFail = 21,
+    /// Identical process variable name on multiple servers
     DblChnl = 25,
+    /// Database value get for that channel failed during channel search
     BuildGet = 27,
+    /// Unable to initialize without the vxWorks VX_FP_TASK task option set
     NeedSFP = 28,
+    /// Event queue overflow has prevented first pass event after event add
     OvEVFail = 29,
+    /// Remote channel has new network address
     NewAddr = 31,
+    /// New or resumed network connection
     NewConn = 32,
+    /// Specified task isn’t a member of a CA context
     NoCACtx = 33,
+    /// Attempt to use defunct CA feature failed
     Defunct = 34,
+    /// The supplied string is empty
     EmptyStr = 35,
+    /// Unable to spawn the CA repeater thread- auto reconnect will fail
     NoRepeater = 36,
+    /// No channel id match for search reply- search reply ignored
     NoChanMsg = 37,
+    /// Resetting dead connection- will try to reconnect
     Dlckrest = 38,
+    /// Server (IOC) has fallen behind or is not responding- still waiting
     ServBehind = 39,
+    /// No internet interface with broadcast available
     Nocast = 40,
 }
 

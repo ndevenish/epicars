@@ -1,4 +1,4 @@
-// #![warn(missing_docs)]
+#![warn(missing_docs)]
 
 //! Rust implementation of EPICS CA protocol and basic variable access layers.
 //!
@@ -94,6 +94,8 @@
 pub mod client;
 pub use crate::client::{Client, ClientBuilder};
 
+// Still to be documented
+#[allow(missing_docs)]
 pub mod dbr;
 
 mod messages;

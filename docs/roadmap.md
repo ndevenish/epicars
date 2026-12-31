@@ -323,25 +323,12 @@ A release of the client and repeater, which are not in 0.1.2, before `claude_pva
 provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0.2.0. Needs 1A and
 1B first.
 
-- [ ] **1C.1 Go through the documentation, now that there is a client.** It was mostly written when
-  this was only a server. The first part is done: the README and crate examples, `Client`,
-  `ClientBuilder`, an example `Provider`, and what each example program is for. The other public
-  items and `missing_docs` remain. Before that:
-  - The server example in `src/lib.rs` never starts the server, because it lacks an `.await`.
-  - The README server example does not compile: `store()` takes a value, not a reference.
-  - The README has no client example, and its introduction only describes a server.
-  - `Client` itself has no documentation. Explain when to use `get`, `subscribe` or `watch`, how
-    reconnecting works, what happens to the last value while disconnected, and the time limits.
-  - 389 public items have no documentation, including 33 in `src/client/` and 21 in `intercom.rs`.
-    Those come first, with the server. 210 are in `messages`, which 1C.2 makes private.
-  - None of the examples that we are keeping (1C.2) say what they are for.
-  - There is no example of writing a `Provider`.
-  - Some names are out of date, such as the `epics_cars` link for the CI badge.
-
-  Say what does not work yet, including that alarms and metadata cannot be set until 2A.
-  *Done when* `cargo test` also compiles the README examples, `cargo doc` has no warnings, and
-  every public item in the client, server and providers is documented. Turn on `missing_docs` for
-  those modules, so that it stays that way.
+- [x] **1C.1 Go through the documentation, now that there is a client.** It was mostly written when
+  this was only a server.
+  - `cargo test` compiles the examples in the README, and runs the example of a `Provider`.
+  - The `missing_docs` lint is on for the whole crate except `dbr`, which has 83 public items without
+    documentation. Those can wait, as steps 2A and 3 change that module.
+  - It says what does not work yet, including that alarms and metadata cannot be set until 2A.
 - [x] **1C.2 Make `messages` private.** It is the raw CA protocol, which users should not need or
   depend on.
   - Three of its types are needed to write a `Provider`: `Access`, `ErrorCondition` and

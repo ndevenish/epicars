@@ -60,6 +60,7 @@ fn into_packets(messages: impl IntoIterator<Item = Message>) -> Vec<Vec<u8>> {
     packets
 }
 
+/// Construct a [`Searcher`] by setting up multiple aspects before running
 pub struct SearcherBuilder {
     search_port: u16,
     stop_token: CancellationToken,
@@ -87,9 +88,11 @@ impl Default for SearcherBuilder {
     }
 }
 impl SearcherBuilder {
+    /// Start from the default settings
     pub fn new() -> Self {
         SearcherBuilder::default()
     }
+    /// Start the searcher
     pub async fn start(self) -> Result<Searcher, io::Error> {
         let (send, request_recv) = mpsc::unbounded_channel();
         let (source, refresh_period) = self.address_source;
@@ -121,6 +124,7 @@ impl SearcherBuilder {
             .await
             .and(Ok(searcher))
     }
+    /// Also stop searching when this is cancelled
     pub fn stop_token(mut self, token: CancellationToken) -> Self {
         self.stop_token = token.child_token();
         self
@@ -133,10 +137,16 @@ impl SearcherBuilder {
         self.search_port = port;
         self
     }
+    /// How long to search for each PV before giving up, or `None` to never give up
+    ///
+    /// The default is one second. This does not apply to [`Searcher::queue_search_until_found`].
     pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
         self
     }
+    /// Send the result of every search here, as the name of the PV and the address of its server
+    ///
+    /// The address is `None` if the search timed out.
     pub fn report_to(
         mut self,
         receiver: mpsc::UnboundedSender<(String, Option<SocketAddr>)>,
@@ -183,6 +193,11 @@ struct SearchRequest {
     eternal: bool,
 }
 
+/// Find the servers of PVs, by broadcasting searches for them
+///
+/// A [`Client`](crate::Client) does this by itself, so this is only needed to find a server
+/// without connecting to it. Searches are repeated until there is an answer, less often each
+/// time. Searching stops when this is dropped.
 #[derive(Debug)]
 pub struct Searcher {
     timeout: Option<Duration>,
@@ -197,9 +212,13 @@ pub struct Searcher {
 }
 
 impl Searcher {
+    /// Start a searcher with the default settings
+    ///
+    /// Use [`SearcherBuilder`] to change these.
     pub async fn start() -> Result<Searcher, io::Error> {
         SearcherBuilder::new().start().await
     }
+    /// Get how long each search lasts before giving up, or `None` if they never do
     pub fn timeout(&self) -> Option<Duration> {
         self.timeout
     }
@@ -294,9 +313,11 @@ impl Searcher {
         self.hurry.notify_one();
     }
 
+    /// Stop searching. Anything still waiting for a result will not get one
     pub fn stop(&self) {
         self.stop_token.cancel();
     }
+    /// Has this been stopped?
     pub fn is_cancelled(&self) -> bool {
         self.stop_token.is_cancelled()
     }
@@ -308,6 +329,7 @@ impl Drop for Searcher {
     }
 }
 
+/// No server answered a search for a PV
 #[derive(Debug)]
 pub struct CouldNotFindError;
 

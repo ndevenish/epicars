@@ -71,6 +71,9 @@ impl<L: Provider> Default for Server<L> {
         }
     }
 }
+/// Control a running [`Server`]
+///
+/// The server stops when this is dropped, so keep it for as long as you want to serve PVs.
 pub struct ServerHandle {
     cancel: CancellationToken,
     handle: JoinHandle<Result<(), io::Error>>,
@@ -80,10 +83,12 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    /// Wait for the server to stop, which it only does if told to or after an error
     pub async fn join(&mut self) -> Result<(), io::Error> {
         (&mut self.handle).await.unwrap()
     }
 
+    /// Stop the server, and wait for it to finish
     pub async fn stop(mut self) -> Result<(), io::Error> {
         self.cancel.cancel();
         self.join().await
@@ -109,54 +114,79 @@ impl Drop for ServerHandle {
     }
 }
 
-// Lifecycle events for things that happen on the server
+/// Lifecycle events for things that happen on the server
+///
+/// Get these from [`ServerHandle::listen_to_events`]. A circuit is the connection to a single
+/// client, and has a channel for each PV that the client is using.
 #[derive(Clone)]
 pub enum ServerEvent {
     /// A client has connected
     CircuitOpened {
+        /// Identifies the circuit in later events, and is not used again by this server
         id: u64,
+        /// The address of the client
         peer: SocketAddr,
     },
     /// A client has disconnected, or been disconnected
     CircuitClose {
+        /// The circuit of the client
         id: u64,
     },
     /// The client has fully identified themselves
     ClientIdentified {
+        /// The circuit of the client
         circuit_id: u64,
+        /// What the client says is the name of its host
         client_hostname: String,
+        /// What the client says is the name of its user
         client_username: String,
     },
     /// Client has opened a channel to a specific PV
     CreateChannel {
+        /// The circuit of the client
         circuit_id: u64,
+        /// Identifies the channel, but only within this circuit
         channel_id: u32,
+        /// The name of the PV
         channel_name: String,
     },
+    /// A client has closed a channel. There is no event for this if it disconnects instead
     ClearChannel {
+        /// The circuit of the client
         circuit_id: u64,
+        /// Identifies the channel, but only within this circuit
         channel_id: u32,
     },
     /// A Client has attempted to read a PV
     Read {
+        /// The circuit of the client
         circuit_id: u64,
+        /// Identifies the channel, but only within this circuit
         channel_id: u32,
+        /// Whether this worked
         success: bool,
     },
     /// A client has attempted to write to a PV
     Write {
+        /// The circuit of the client
         circuit_id: u64,
+        /// Identifies the channel, but only within this circuit
         channel_id: u32,
+        /// Whether this worked
         success: bool,
     },
     /// A client has subscribed to events
     Subscribe {
+        /// The circuit of the client
         circuit_id: u64,
+        /// Identifies the channel, but only within this circuit
         channel_id: u32,
     },
     /// A client has unsubscribed from events
     Unsubscribe {
+        /// The circuit of the client
         circuit_id: u64,
+        /// Identifies the channel, but only within this circuit
         channel_id: u32,
     },
 }
@@ -961,6 +991,7 @@ pub struct ServerBuilder<L: Provider> {
 }
 
 impl<L: Provider> ServerBuilder<L> {
+    /// Start from the default settings, serving the PVs of this provider
     pub fn new(provider: L) -> ServerBuilder<L> {
         ServerBuilder {
             beacon_port: get_default_beacon_port(),
@@ -971,27 +1002,46 @@ impl<L: Provider> ServerBuilder<L> {
             beacons: true,
         }
     }
+    /// The port to send beacons to, instead of `EPICS_CA_REPEATER_PORT` or 5065
     pub fn beacon_port(mut self, port: u16) -> ServerBuilder<L> {
         self.beacon_port = port;
         self
     }
+    /// The port to receive searches on, instead of `EPICS_CA_SERVER_PORT` or 5064
+    ///
+    /// Several servers on a host can share this. Use 0 for any free port, and
+    /// [`ServerHandle::search_port`] to find out which.
     pub fn search_port(mut self, port: u16) -> ServerBuilder<L> {
         self.search_port = port;
         self
     }
+    /// Whether to broadcast beacons, which is on by default
+    ///
+    /// These are how clients quickly find out that a server has started.
     pub fn beacons(mut self, active: bool) -> ServerBuilder<L> {
         self.beacons = active;
         self
     }
+    /// The port to accept connections on, which must be free
+    ///
+    /// Use 0 for any free port. The default is `EPICS_CA_SERVER_PORT` or 5064, or any free port
+    /// if that is in use. Clients find out which from the answers to their searches.
     pub fn connection_port(mut self, port: u16) -> ServerBuilder<L> {
         self.connection_port = Some(port);
         self
     }
+    /// Also stop the server when this is cancelled
+    ///
+    /// This works both ways: stopping the server, or dropping its [`ServerHandle`], cancels the
+    /// token. Use a [child token](CancellationToken::child_token) to avoid that.
     pub fn cancellation_token(mut self, cancel: CancellationToken) -> ServerBuilder<L> {
         self.cancellation_token = cancel;
         self
     }
 
+    /// Start the server, returning once it is ready for clients
+    ///
+    /// This fails if a port cannot be used.
     #[allow(clippy::result_unit_err)]
     pub async fn start(self) -> Result<ServerHandle, ()> {
         let shutdown = self.cancellation_token.clone();
