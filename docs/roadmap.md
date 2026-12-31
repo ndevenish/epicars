@@ -317,18 +317,26 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   depend on.
   - Three of its types are needed to write a `Provider`: `Access`, `ErrorCondition` and
     `MonitorMask`. Export them from `providers`, until 3.7 replaces them.
-  - Remove the `linear-caget` and `watch-broadcasts` examples, which build and parse raw messages.
-    Examples should show the `Client` and server, so that they can work for PVA as well as CA.
+  - Remove the `linear-caget` example, which builds raw messages to do what `caget` does. Examples
+    should show the `Client` and server, so that they can work for PVA as well as CA.
+  - Keep `watch-broadcasts`, which is useful for finding network problems. It only needs to know who
+    searched for which names, and which servers sent beacons. Offer that as a small public type, such
+    as `BroadcastWatcher` returning `Search` and `Beacon` events, with nothing specific to CA. PVA has
+    the same two, so 4.4 can add them. Also fix these in the example:
+    - It opens port 5065 as shared, which breaks other clients (1.13). Get beacons from the repeater.
+    - It uses a whole CPU core while waiting.
+    - A bad beacon makes it panic.
   - Move `connection_tests.rs` and `unresponsive_tests.rs` into `src/`, as they use raw messages to
     imitate servers. `repeater_tests.rs` must stay in `tests/`, as it runs the repeater program, so
     write out the bytes of the few messages that it needs.
   - Export the errors that users can receive but not name: `SubscriberRecvError`,
     `SubscriberTryRecvError` and `CouldNotFindError`.
 
-  Best done in 0.2.0, which already breaks existing code, but do not hold up the release for it. The
-  examples and the public module can stay for 0.2.0 if needed, and go before step 3. In that case,
+  Best done in 0.2.0, which already breaks existing code, but do not hold up the release for it. Both
+  examples and the public module can stay for 0.2.0 if needed, but deal with them before step 3. In that case,
   say in the changelog that `messages` will become private. Export the types and errors either way.
-  *Done when* the module is private, all of the existing tests still run and pass, and the
+  *Done when* the module is private, all of the existing tests still run and pass,
+  `watch-broadcasts` shows searches and beacons with a repeater already running, and the
   `Provider` example in the documentation only uses exported types.
 - [ ] **1C.3 Add a changelog**, starting from the notes in
   [Where things stand](#where-things-stand). Cover everything since 0.1.2, with what has to change in
@@ -525,7 +533,8 @@ pipeline flow control. Keep only sanitized capture fixtures in Git.
   same limits, but reports success for a write to a single PV that leaves out `value`.
   *Done when* tests cover a PUT of the value alone, the value with an alarm, an alarm alone, and an
   enum's index and choices, and none of them changes the alarm, metadata or choices.
-- [ ] **4.4 tokio driver** (2.1 to 2.4, 2.12), sharing code with the CA one.
+- [ ] **4.4 tokio driver** (2.1 to 2.4, 2.12), sharing code with the CA one. Show PVA searches and
+  beacons in `watch-broadcasts` too (1C.2).
 - [ ] **4.5 Interop.** Run `pvget`, `pvput`, `pvmonitor`, `pvinfo` and `pvlist`, and the
   pvxs equivalents, against the example server.
   *Done when* both toolsets pass, one `store()` reaches `camonitor` and `pvmonitor`, and both
