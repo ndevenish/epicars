@@ -163,7 +163,9 @@ Until 3.7c, every subscriber still gets every update, whatever its event mask.
   control limits, alarm and warning limits, and enum choices. Add the alarm limits to `Meta`,
   which does not have them. Decide what clients see for a limit that was not set; it should not
   be the full range of the type. An automatic `_RBV` PV gets the same metadata.
-  Fill in CA's `GR` and `CTRL` types from `Meta`, for both reads and monitors.
+  Fill in CA's `GR` and `CTRL` types from `Meta`, for both reads and monitors. This must include
+  requests for a different type of number to the PV, which now lose the units and limits. Reading a
+  number as a string should use the precision, once there is a way to tell that it was set.
 
   Make enums usable, as the choices are of little use without this. `PVBuilder` cannot create an
   enum PV at all yet.

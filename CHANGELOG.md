@@ -12,12 +12,19 @@ version can have breaking changes.
   `(number.into(), Meta::timestamped(TimeStamp::now()))` instead of `Dbr::Basic(number.into())`. If you
   already have a `Dbr`, then use `dbr.to_value_and_meta()`. This loses alarm and warning limits, and
   the choices of an enum. More of this trait will change before the release.
+- The limits in `DbrGraphics::Char` and `DbrControl::Char` are now `u8`, as they are unsigned in CA.
 
 ### Added
 
 - The `value` module, with types that can also represent PVA data.
 - The `ca` feature, which is on by default and has everything except `value` and `utils`, and the
   `pva` feature, which does not do anything useful yet.
+- Clients can read a number as a string, such as with `caget -d DBR_STRING`, and can write a number to
+  a PV of strings. Both were errors. An enum still cannot be read as a string.
+
+### Fixed
+
+- The default limits of a `Char` PV were sent as 128 to 127, instead of 0 to 255.
 
 ## 0.2.1 (2026-12-31)
 
