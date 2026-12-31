@@ -103,3 +103,25 @@ async fn test_large_array() {
     tokio::time::timeout(timeout, put).await.unwrap().unwrap();
     assert!(pv.load() == reversed, "wrote a different array");
 }
+
+#[tokio::test]
+async fn prefixed_monitor_receives_updates_after_initial_read() {
+    let mut provider = IntercomProvider::new();
+    provider.prefix = "PRE:".into();
+    let pv = provider.add_pv("A", 0i32).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    let mut sub = client.subscribe::<i32>("PRE:A");
+    let limit = Duration::from_secs(2);
+    let initial = tokio::time::timeout(limit, sub.recv())
+        .await
+        .expect("initial reading for PRE:A timed out")
+        .unwrap();
+    assert_eq!(initial, 0);
+
+    pv.store(1);
+    let update = tokio::time::timeout(limit, sub.recv())
+        .await
+        .expect("PRE:A missed an update stored under A")
+        .unwrap();
+    assert_eq!(update, 1);
+}

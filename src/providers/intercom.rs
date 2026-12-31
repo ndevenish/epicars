@@ -120,8 +120,11 @@ struct PV {
     /// the initial value - but currently this lets us share behaviour with
     /// client::receivers::Watcher; possible rework later.
     watcher: watch::Sender<Option<Dbr>>,
-    /// Trigger channel, to notify the server there is a new broadcast available
-    triggers: HashMap<SubscriberId, mpsc::Sender<String>>,
+    /// Trigger channels, to notify the server there is a new broadcast available.
+    ///
+    /// Each has the name that was subscribed to, as that is the only one that the server
+    /// knows. It is not the same as `name` if the provider has a prefix.
+    triggers: HashMap<SubscriberId, (String, mpsc::Sender<String>)>,
     /// The EPICS record type, for CLASS_NAME responses
     epics_record_type: Option<String>,
     /// Whether this PV can be written via EPICS
@@ -194,15 +197,9 @@ impl PV {
         let _ = self.sender.send(value.clone());
         let _ = self.watcher.send(Some(value));
         // Send the "please look at" triggers, filtering out any that are dead
-        self.triggers = self
-            .triggers
-            .iter() // TODO: Should this be into_iter?
-            .filter_map(|(k, t)| match t.try_send(self.name.clone()) {
-                Ok(_) => Some((*k, t.clone())),
-                Err(TrySendError::Full(_)) => Some((*k, t.clone())),
-                Err(TrySendError::Closed(_)) => None,
-            })
-            .collect();
+        self.triggers.retain(|_, (name, trigger)| {
+            !matches!(trigger.try_send(name.clone()), Err(TrySendError::Closed(_)))
+        });
         Ok(())
     }
 }
@@ -539,7 +536,8 @@ impl Provider for IntercomProvider {
             .lock()
             .unwrap();
         let subscriber = SubscriberId::new();
-        pv.triggers.insert(subscriber, trigger);
+        pv.triggers
+            .insert(subscriber, (pv_name.to_string(), trigger));
         Ok((subscriber, pv.sender.subscribe()))
     }
 
@@ -589,6 +587,28 @@ mod tests {
             pv.lock().unwrap().load_for_ca(None).data_type().basic_type,
             DbrBasicType::Char
         );
+    }
+
+    /// The server only knows the name that was subscribed to, so that must be what it gets
+    #[test]
+    fn test_triggers_have_subscribed_name() {
+        use crate::{dbr::DBR_BASIC_INT, messages::MonitorMask};
+
+        for (prefix, name) in [("", "A"), ("PRE:", "PRE:A"), ("PRE:", "A")] {
+            let mut p = IntercomProvider::new();
+            p.prefix = prefix.to_string();
+            let pv = p.add_pv("A", 0i16).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let (subscriber, _updates) = p
+                .monitor_value(name, DBR_BASIC_INT, 1, MonitorMask::default(), tx)
+                .unwrap();
+            pv.store(1);
+            assert_eq!(rx.try_recv().unwrap(), name);
+
+            p.cancel_monitor_value(name, subscriber, DBR_BASIC_INT, 1);
+            pv.store(2);
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

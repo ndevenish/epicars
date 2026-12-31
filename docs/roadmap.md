@@ -255,7 +255,7 @@ A failing test establishes the bug. Tick each item only after the fix passes.
   circuit queue of notifications for A must still let the server discover pending work for B.
   *Done when* a burst filling the queue for A followed by one store to B delivers B's
   new value without any further stores. Check the direct read and connection state too.
-- [ ] **1A.2 Deliver prefixed updates.** Preserve the external subscription name or route
+- [x] **1A.2 Deliver prefixed updates.** Preserve the external subscription name or route
   by subscription identity. *Done when* subscribing to `PRE:A` for a provider exposing
   `A` under `PRE:` returns both the initial value and the next update.
 - [ ] **1A.3 Keep local watchers current.** Retain the latest store even with no receivers.
