@@ -120,10 +120,8 @@ What this doesn't do (yet):
 - Work at all without tokio. There are ambitions to make this flexible over
   async runtime, specifically [Embassy] for embedded usage, but the only evidence
   of this so far is lightly in some of the design decisions.
-- Speak PVAccess. [`docs/pvaccess-feasibility.md`] is an investigation into what
-  adding it would involve, and how the existing protocol/provider split would need
-  to change to serve both at once. Nothing is implemented, and no decision has been
-  taken to implement it.
+- Speak PVAccess. The types that both protocols will share, and part of the wire format, are
+  there, but there is not yet a server or client.
 
 Plans for embedded usage and for PVAccess are in the [roadmap](docs/roadmap.md). See the
 [changelog](CHANGELOG.md) for what to change when upgrading from 0.1.
@@ -135,4 +133,3 @@ Plans for embedded usage and for PVAccess are in the [roadmap](docs/roadmap.md).
 ["DBR" types]:
     https://docs.epics-controls.org/en/latest/internal/ca_protocol.html#payload-data-types
 [Embassy]: https://embassy.dev/
-[`docs/pvaccess-feasibility.md`]: docs/pvaccess-feasibility.md

@@ -1,7 +1,8 @@
 # Agent instructions
 
 `epicars` is a pure Rust implementation of the EPICS Channel Access (CA) protocol, on tokio: a
-server, a client and a CA repeater. It does not use the C library from epics-base.
+server, a client and a CA repeater. It does not use the C library from epics-base. pvAccess (PVA)
+is being added, but has no server or client yet.
 
 [docs/roadmap.md](docs/roadmap.md) has the plan, the status of each numbered item, the working
 rules and the design decisions. Read the relevant step before starting on one, and tick items off
@@ -18,9 +19,11 @@ cargo test --test put_tests                   # One file from tests/
 cargo test --test put_tests numbers_are_not   # Tests matching a name
 cargo fmt --check
 cargo clippy -- -D warnings
+cargo test --features pva                     # As well as without, for tests and clippy
+cargo check --no-default-features
 ```
 
-CI runs `cargo build`, `cargo test` and the last two. The pre-commit hooks run fmt, clippy and
+CI runs all of these except for the ones that pick out tests. The pre-commit hooks run fmt, clippy and
 `cargo check`.
 
 To try things by hand, there are `caget`, `camonitor` and `simple-intercom` in `examples/`, such as
@@ -33,6 +36,11 @@ To try things by hand, there are `caget`, `camonitor` and `simple-intercom` in `
 - `dbr.rs` has the CA data types. `DbrValue` is an array of one basic type, and `Dbr` is a value
   with the metadata of its category (`STS`, `TIME`, `GR`, `CTRL`). Conversions between types, and to
   and from Rust types, are here.
+- `value/` has the types that do not depend on the protocol. `Value` is the data, `Field` describes its
+  type, and `Meta` has the alarm, timestamp, display and control limits. `value/ca.rs` converts them
+  to and from `DbrValue` and `Dbr`. PVs store a `Value`, and subscribers receive `(Value, Meta)`.
+- `pva/` is the start of the PVA wire format, behind the `pva` feature. It is private, and nothing
+  uses it yet.
 - `server.rs` answers UDP searches, sends beacons, and runs one `Circuit` task per TCP connection.
   It is generic over `Provider`.
 - `providers/` is how a server gets values. `Provider` is a synchronous trait, which is cloned for
@@ -59,6 +67,22 @@ Things that are easy to get wrong:
   server only reads updates once triggered.
 - **Connection state:** publish the new value before `Connected`, so that `Connected` always means
   that the value is fresh.
+
+- **Storing a value** must work from code that is not async, so never waits. If the `trigger` channel is
+  full then that is fine, as the update is already waiting to be read.
+
+## PVA
+
+[docs/pvaccess-implementation-plan.md](docs/pvaccess-implementation-plan.md) has the details of the
+wire format, but the roadmap wins where they disagree. `src/pva/` differs from `messages.rs` on
+purpose:
+
+- It does not use `nom`, because the byte order is chosen for each connection. Use `PvaReader` and
+  `PvaWriter`, with `PvaDecode` and `PvaEncode`. Keep `nom` for CA.
+- There is one enum for messages, as the header says which direction each is going in.
+
+Test anything on the wire against `pvget`, `pvput`, `pvmonitor` and `pvinfo` from epics-base or pvxs,
+and not only against our own code.
 
 ## Tests
 

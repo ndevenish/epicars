@@ -1,6 +1,8 @@
 # Adding pvAccess to epicars — implementation plan
 
-**Status:** plan only. Nothing here is implemented. This document assumes the
+**Status:** phase 0, and items 1.1 to 1.7, are done. The [roadmap](roadmap.md) says what is
+next and in what order, and wins where the two disagree. Use this for the details of
+the wire format. This document assumes the
 decision to proceed has been taken; if it has not, read
 [`pvaccess-feasibility.md`](pvaccess-feasibility.md) first — that is the
 investigation this plan was derived from, and this document cites it (as "§n")

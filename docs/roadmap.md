@@ -10,7 +10,7 @@ Goals:
 3. pvAccess (PVA) works alongside Channel Access (CA), as a server and as a client.
 4. PVs carry alarms, units, precision and limits, which both protocols serve and clients can read.
 
-The `claude_pva` branch has a detailed plan, `docs/pvaccess-implementation-plan.md`, called
+There is a detailed plan in [pvaccess-implementation-plan.md](pvaccess-implementation-plan.md), called
 "the PVA plan" here. It remains the reference for wire formats. **Where the two disagree,
 this document wins**; the differences are listed in [Changes to the PVA plan](#changes-to-the-pva-plan).
 
@@ -19,10 +19,9 @@ Line numbers are for `main` at `0a1df1d`, before step 1, so search for the names
 ## Where things stand
 
 Steps 0, 1, 1A, 1B and 1C are done, and 0.2.0 was released on 2026-12-31. `main` is now 0.3.0, as
-step 2 changes the provider interface. **Step 2 is next:** merge `claude_pva`, once the regressions
-from 1A pass on both main and the proposed integration. Then add metadata and alarms over CA in
-Step 2A, and a derive macro for whole devices in Step 2B, before extracting the shared core in
-Step 3.
+step 2 changes the provider interface. `claude_pva` is merged. **2.5 is next:** store the type that
+the application chose. Then add metadata and alarms over CA in Step 2A, and a derive macro for whole
+devices in Step 2B, before extracting the shared core in Step 3.
 
 The review records the original evidence. Track implementation status here and use
 the PVA plan for wire details. Its original server-only estimate does not cover this
@@ -123,28 +122,32 @@ Still to do:
 
 ## Step 2: merge the PVA work so far
 
-- [ ] **2.1 Integrate after tagging 0.2.0 (1C.4).** The [trial merge](roadmap-review.md#integration-findings)
-  compared `78c0d1c` and `dd94601` from `0a1df1d`. Local and remote-tracking PVA refs
-  matched then. Check the current tips before integrating. Preserve the client builder,
-  repeater and CA feature gates in `src/lib.rs` and `src/utils.rs`. Recheck the automatic
-  merges in the provider and server against 1A. The branch refuses to convert neutral metadata
-  to `GR` and `CTRL`, because they were stubs; connect it to the types fixed in 1A.5 to 1A.7.
-  Adapt `Refuser::monitor_value` in `tests/connection_tests.rs` to `(Value, Meta)`
-  and gate the repeater binary on `ca`.
-- [ ] **2.2 Reconcile documentation.** Verify the PVA plan and contributor guidance
-  agree with this roadmap after integration. Document the monitor payload change for
-  external providers and coordinate its release with the 3.7 migration if possible.
-- [ ] **2.3 Extend CI before merging to main.** Keep the default suite, add tests and
-  Clippy with `--features pva`, and check `cargo check --no-default-features`. PVA still
-  implies CA. Add independent CA and PVA builds when 3.7 removes that dependency.
-  *Done when* the combined tree passes these checks, including all the 1A tests in
-  both test configurations. Merge that tree before starting 2A.
-- [ ] **2.4 Keep `pva` private**, as part of the same merge. It is public on the branch, but like
-  `messages` (1C.2) it is the raw protocol, which users should not depend on. `value` stays public.
-  Nothing uses the module until step 4, so allow dead code and unused imports in it until then. Six
-  documentation examples import from it, so turn those into unit tests. Clippy also checks the names
-  of private methods more strictly, and objects to two that start with `from_`.
-  *Done when* the module is private, and 2.3 still passes with none of those examples lost.
+- [x] **2.1 Integrate** the `claude_pva` branch, keeping the fixes from 1A on top of its storage, and
+  connecting `Meta` to the `GR` and `CTRL` types. `Meta` does not have alarm limits, warning limits or
+  enum choices yet, so these are lost in converting, until 2A.1.
+- [x] **2.2 Reconcile documentation.** The change for external providers is in the changelog. 3.7 will
+  change `Provider` again, so avoid releasing 0.3.0 between the two if possible.
+- [x] **2.3 Extend CI**, with tests and Clippy for `--features pva`, and
+  `cargo check --no-default-features`. PVA still implies CA. Add independent CA and PVA builds when
+  3.7 removes that dependency.
+- [x] **2.4 Keep `pva` private.** Like `messages` (1C.2) it is the raw protocol, which users should not
+  depend on. `value` stays public. Nothing uses the module until step 4, so it allows dead code and
+  unused imports until then.
+- [ ] **2.5 Store the type that the application chose.** Values still become a CA type on their way
+  into a PV. That turns every number into an array, a `String` into an array of bytes, and a `bool`
+  into a byte, and PVA would show clients the result. Metadata and enums (2A) would also be built on
+  this, so do it first.
+  - Convert straight from the Rust type to `Value`, and only convert to a CA type where a CA client
+    reads or writes. Keep the CA types that clients see today, such as a `Char` array for a `String`.
+  - Convert writes to the type of the PV, with the same rules for each protocol. Bytes written to
+    text have to be UTF-8, or the write is refused. This replaces `DefaultEpicsClass::is_text`.
+  - Allow types that CA lacks, such as `u32`. Decide what a CA client gets for a value that does not
+    fit, or a type like `i64` that never does.
+  - Pad to the minimum length without converting to a CA type and back.
+  - `Watcher` and `Intercom::watch` still use `Dbr`, so change those as well.
+
+  *Done when* the stored `Value` of a number, `String` and `bool` are each a scalar of that type, an
+  array stays an array at any length including one, and every existing CA test passes unchanged.
 
 ## Step 2A: metadata and alarms over CA
 

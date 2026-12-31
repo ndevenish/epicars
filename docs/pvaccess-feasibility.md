@@ -1,6 +1,8 @@
 # Adding pvAccess to epicars — feasibility study
 
-**Status:** investigation only. Nothing here is implemented, and no decision has
+**Status:** kept for its reasons. The work has since started, and the
+[roadmap](roadmap.md) says what is done and what is next. When this was written,
+nothing was implemented, and no decision had
 been taken to implement it.
 
 **Scope:** a standalone pvAccess implementation, consistent with the crate's
