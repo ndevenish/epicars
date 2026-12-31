@@ -391,12 +391,21 @@ Until 3.7c, every subscriber still gets every update, whatever its event mask.
   be the full range of the type. An automatic `_RBV` PV gets the same metadata.
   Fill in CA's `GR` and `CTRL` types from `Meta`, for both reads and monitors.
 
+  Make enums usable, as the choices are of little use without this. `PVBuilder` cannot create an
+  enum PV at all yet.
+  - Reading one as a string gives the name of the current choice, as an IOC does. Now it is an error.
+  - Accept writes of a choice's name, or of its number, either as a number or as text. Refuse
+    anything else. Now `convert_to` refuses every number, and `parse_into` reaches a `todo!()`.
+  - Both need the choices, which `DbrValue` does not have, so convert where `Meta` is available.
+
   Let the application change limits while running, such as `set_alarm_limits(5.0, 90.0)`. This is a
   property change (3.7c), and works out any automatic alarm again (3.7d). Clients cannot change
   metadata themselves. An IOC allows that through a PV for each field, such as `TEMP.HIHI`, which we
   do not provide. An application can connect the method to a writable PV if it wants this.
   *Done when* `libca` reads back everything that CA can carry, for each numeric type and enums, and
-  a monitor for a `CTRL` type sees a limit change without the value being written.
+  a monitor for a `CTRL` type sees a limit change without the value being written. For an enum, it
+  also reads and monitors the name as a string, writes by name and by number, and gets an error for
+  a name or number that is not a choice.
 - [ ] **2A.2 Let the application set alarms**: `store_with_alarm(value, alarm)` updates both at
   once, and `set_alarm(alarm)` changes only the alarm. An alarm stays until the application changes
   it: a plain `store()`, or a write from a client, keeps it. Document this, as EPICS records differ
