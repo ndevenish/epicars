@@ -35,13 +35,9 @@ Known gaps in the client:
   subscription to it stays `Connecting`.
 - A dropped `Watcher` or `Subscription` for a PV that is never found carries on being searched for.
 - Waiting for a write to complete has no time limit. This is deliberate, see 1.12.
-- `ClientBuilder::search_port`, and the port given to `Client::new_with`, have no effect: the
-  `Searcher` never uses it.
 
 Known gaps in the server:
 
-- If `Provider::read_value` fails for a PV that a client is already using, then its circuit panics,
-  which disconnects the client.
 - `Provider::cancel_monitor_value` is not called when a client disconnects or closes a channel, only
   when it unsubscribes.
 
@@ -62,6 +58,8 @@ For the release notes, as there is no changelog until 1C.3:
 - The `messages` module is now private. Import `Access`, `ErrorCondition` and `MonitorMask` from
   `providers`. The first two no longer convert from `u32`.
 - `BroadcastWatcher` shows the searches and beacons on the network.
+- `ClientBuilder::search_port`, and the port given to `Client::new_with`, used to be ignored.
+- An error from `Provider::read_value` is now sent to the client, instead of disconnecting it.
 - Messages over 64 KB now work, in both the client and the server.
 - The client can read every `GR` and `CTRL` type, which used to panic. `DbrGraphics::Enum` now has
   the choices.

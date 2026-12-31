@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use core::{panic, str};
+use core::panic;
 use pnet::datalink;
 use std::{
     collections::HashMap,
@@ -682,10 +682,14 @@ impl<L: Provider> Circuit<L> {
                 });
                 // Send back an initial value\
                 let name = channel.name.clone();
-                let value = self.do_read_dbr(&name, msg.data_type);
-                let response = msg.respond(&value).unwrap_or_else(|e| {
-                    EventAddResponse::failure(msg.data_type, msg.subscription_id, e)
-                });
+                // If this fails then the subscription is still open, so can recover
+                let response = self
+                    .library
+                    .read_value(&name, Some(msg.data_type))
+                    .and_then(|value| msg.respond(&value))
+                    .unwrap_or_else(|e| {
+                        EventAddResponse::failure(msg.data_type, msg.subscription_id, e)
+                    });
                 Ok(vec![response.into()])
             }
             Message::EventCancel(msg) => {
@@ -817,13 +821,11 @@ impl<L: Provider> Circuit<L> {
         }
     }
 
-    fn do_read_dbr(&self, name: &str, data_type: DbrType) -> Dbr {
-        self.library.read_value(name, Some(data_type)).unwrap()
-    }
-
     fn do_read(&self, request: &ReadNotify) -> Result<ReadNotifyResponse, ErrorCondition> {
         let channel = &self.channels[&request.server_id];
-        let pv = self.do_read_dbr(&channel.name, request.data_type);
+        let pv = self
+            .library
+            .read_value(&channel.name, Some(request.data_type))?;
 
         // Read the data into a Vec<u8>
         let (data_count, data) = pv
@@ -972,19 +974,28 @@ impl<L: Provider> ServerBuilder<L> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
 
     use futures::{SinkExt, StreamExt};
-    use tokio::select;
+    use tokio::{
+        select,
+        sync::{broadcast, mpsc},
+    };
 
     use crate::{
-        Provider, ServerBuilder,
+        Provider, ServerBuilder, ServerHandle,
         dbr::{Dbr, DbrType},
         messages::{
             ClientMessage, ErrorCondition, EventAdd, EventCancel, Message, MessageError,
-            MonitorMask,
+            MonitorMask, ReadNotify,
         },
-        providers::IntercomProvider,
+        providers::{IntercomProvider, SubscriberId, intercom::Intercom},
         utils::test::{bare_test_client, test_server},
     };
 
@@ -1205,5 +1216,105 @@ mod tests {
         let mut ids = [updated(&mut client).await, updated(&mut client).await];
         ids.sort();
         assert_eq!(ids, [1, 2]);
+    }
+
+    /// Has one PV, which can stop being readable
+    #[derive(Clone, Default)]
+    struct Unreliable {
+        inner: IntercomProvider,
+        failing: Arc<AtomicBool>,
+    }
+    impl Provider for Unreliable {
+        fn provides(&self, pv_name: &str) -> bool {
+            self.inner.provides(pv_name)
+        }
+        fn read_value(&self, pv_name: &str, kind: Option<DbrType>) -> Result<Dbr, ErrorCondition> {
+            if self.failing.load(Ordering::Relaxed) {
+                return Err(ErrorCondition::GetFail);
+            }
+            self.inner.read_value(pv_name, kind)
+        }
+        fn monitor_value(
+            &mut self,
+            pv_name: &str,
+            data_type: DbrType,
+            data_count: usize,
+            mask: MonitorMask,
+            trigger: mpsc::Sender<String>,
+        ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+            self.inner
+                .monitor_value(pv_name, data_type, data_count, mask, trigger)
+        }
+    }
+
+    /// Set up a client that already has a channel to a PV, which then cannot be read
+    async fn unreadable_pv() -> (
+        Intercom<i16>,
+        ServerHandle,
+        impl StreamExt<Item = ClientItem> + SinkExt<Message, Error: std::fmt::Debug> + Unpin,
+        u32,
+    ) {
+        let mut provider = Unreliable::default();
+        let pv = provider.inner.add_pv("TEST", 42i16).unwrap();
+        let failing = provider.failing.clone();
+        let server = test_server(provider).await;
+        let mut client = bare_test_client(server.connection_port()).await;
+        client.do_handshake().await.unwrap();
+        let server_id = client.create_channel("TEST", 0).await;
+        failing.store(true, Ordering::Relaxed);
+        (pv, server, client, server_id)
+    }
+
+    async fn next_message(
+        client: &mut (impl StreamExt<Item = ClientItem> + Unpin),
+    ) -> ClientMessage {
+        tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .expect("timed out waiting for the server")
+            .expect("the server closed the circuit")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn failing_to_read_is_reported_to_the_client() {
+        let (_pv, _server, mut client, server_id) = unreadable_pv().await;
+        let read = ReadNotify {
+            data_type: "DBR_INT".parse().unwrap(),
+            data_count: 1,
+            server_id,
+            client_ioid: 7,
+        };
+        client.send(Message::ReadNotify(read)).await.unwrap();
+        let ClientMessage::ECAError(error) = next_message(&mut client).await else {
+            panic!("did not get an error");
+        };
+        assert_eq!(error.condition, ErrorCondition::GetFail);
+        client.send(Message::Echo).await.unwrap();
+        assert!(matches!(
+            next_message(&mut client).await,
+            ClientMessage::Echo
+        ));
+    }
+
+    #[tokio::test]
+    async fn subscribing_can_recover_from_failing_to_read() {
+        let (pv, _server, mut client, server_id) = unreadable_pv().await;
+        let add = EventAdd {
+            data_type: "DBR_INT".parse().unwrap(),
+            data_count: 1,
+            server_id,
+            subscription_id: 3,
+            mask: MonitorMask::default(),
+        };
+        client.send(add.into()).await.unwrap();
+        for expected in [ErrorCondition::GetFail, ErrorCondition::Normal] {
+            let ClientMessage::EventAddResponse(update) = next_message(&mut client).await else {
+                panic!("did not get a subscription response");
+            };
+            assert_eq!(update.subscription_id, 3);
+            assert_eq!(update.status_code, expected);
+            // Updates do not need to be read, so still work
+            pv.store(1);
+        }
     }
 }

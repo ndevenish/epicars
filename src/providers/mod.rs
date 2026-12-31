@@ -173,8 +173,8 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
     /// The record that you return with no requested_type is used for
     /// the native type and data count that is reported to new subscribers.
     ///
-    /// Once this has succeeded for a PV, it must keep doing so. Currently, returning an error
-    /// for a client that is already using the PV will disconnect that client.
+    /// Any error is sent to the client. If it was subscribing, then the subscription stays
+    /// open, and works again from the next update.
     fn read_value(
         &self,
         pv_name: &str,
