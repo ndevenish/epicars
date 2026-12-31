@@ -8,6 +8,7 @@ Goals:
 2. The crate runs on microcontrollers with Embassy. **The RP2040 (`thumbv6m-none-eabi`)
    must work.** Serving PVs is required; a client is wanted too.
 3. pvAccess (PVA) works alongside Channel Access (CA), as a server and as a client.
+4. PVs carry alarms, units, precision and limits, which both protocols serve and clients can read.
 
 The `claude_pva` branch has a detailed plan, `docs/pvaccess-implementation-plan.md`, called
 "the PVA plan" here. It remains the reference for wire formats. **Where the two disagree,
@@ -18,7 +19,8 @@ Line numbers are for `main` at `0a1df1d`, before step 1, so search for the names
 ## Where things stand
 
 Steps 0 and 1 landed. The [repository review](roadmap-review.md) reproduced four more
-CA failures. **Step 1A is next.** Merge `claude_pva` in Step 2 once those regressions
+CA failures, and testing with the EPICS client library then found that metadata requests are
+broken (1A.5 to 1A.7). **Step 1A is next.** Merge `claude_pva` in Step 2 once those regressions
 pass on both main and the proposed integration. Do this before extracting the shared
 core in Step 3. Step 1B can run in parallel and must pass before release.
 
@@ -32,6 +34,13 @@ Known gaps in the client:
   subscription to it stays `Connecting`.
 - A dropped `Watcher` or `Subscription` for a PV that is never found carries on being searched for.
 - Waiting for a write to complete has no time limit. This is deliberate, see 1.12.
+
+Known gaps in metadata, addressed by 1A.5 to 1A.7, 3.7a to 3.7d and 6.3:
+
+- Every PV reports "no alarm", and an application has no way to set one.
+- Units, precision and limits cannot be set, so clients get blanks and the full range of the type.
+- `Watcher` and `Subscription` give only the value, not its alarm or timestamp.
+- The server ignores the event mask, so every subscriber gets every update.
 
 For the release notes, as there is no changelog:
 
@@ -73,6 +82,8 @@ cargo check -p epicars-core --target thumbv8m.main-none-eabihf
 | The core owns subscription lifetimes and bounds queued updates | Replaces two tokio channels, `SubscriberId` and `cancel_monitor_value`, on every platform |
 | The core logs through its own macros | `tracing-core` 0.1.37 needs compare-and-swap and `Arc`, which the RP2040 lacks, and has no option to substitute them |
 | Atomics and `Arc` come from `portable-atomic` with `critical-section` on microcontrollers | Neither target has `AtomicU64`; `thumbv6m` has no `Arc`. **Never enable its single-core option: the RP2040 has two cores** |
+| Alarms and metadata belong to the PV and travel with its value, not in separate PVs | Both protocols work this way, so one model serves both |
+| The application sets alarms. Deriving them from limits is optional, and comes later | Avoids rebuilding the EPICS record system |
 | A `Client` speaks one protocol, chosen when it is built; both kinds return the same `Watcher` | Searching both needs a rule for PVs that answer on both. Left for later |
 
 ---
@@ -233,7 +244,8 @@ Use a different port in tests, so that they do not disturb a real repeater.
 ## Step 1A: CA correctness
 
 Keep [the four reproductions](roadmap-review.md#appendix-regression-patch) as regression
-tests. A failing test establishes the bug. Tick each item only after the fix passes.
+tests for 1A.1 to 1A.4. Items 1A.5 to 1A.7 were found later, and need failing tests first.
+A failing test establishes the bug. Tick each item only after the fix passes.
 
 - [ ] **1A.1 Deliver updates across PVs under load.** Keep `store()` synchronous. A full
   circuit queue of notifications for A must still let the server discover pending work for B.
@@ -248,6 +260,19 @@ tests. A failing test establishes the bug. Tick each item only after the fix pas
 - [ ] **1A.4 Retain partially read frames.** Keep framing state across monitor wakeups.
   *Done when* an Echo split across a monitor update still gets its reply on that circuit.
   Preserve the existing whole-frame test. Extend coverage to payload splits in 3.8.
+- [ ] **1A.5 Fix the `GR` and `CTRL` layout for floats and doubles.** Two bytes of padding are
+  missing between the precision and the units. `GR_FLOAT` has them before the value instead.
+  `libca` reads every limit as `nan`, and a value of 2.5 as 0.0.
+  *Done when* tests check the bytes of every numeric `GR` and `CTRL` type against the layouts
+  in `db_access.h`, and `libca` reads back the right value and limits.
+- [ ] **1A.6 Send the upper control limit before the lower.** They are swapped for every type.
+  *Done when* the tests for 1A.5 use different upper and lower limits, and pass.
+- [ ] **1A.7 Do not panic on `GR` and `CTRL` requests for strings and enums.** They reach a
+  `todo!()`: requesting `CTRL_STRING` from a string array PV drops that client's connection. For
+  strings, both have the same layout as `STS_STRING`. For enums, send the list of choices, which
+  is empty until 3.7a. The client has a `todo!()` for parsing every `GR` and `CTRL` type; parse them.
+  *Done when* every combination of type and category round-trips through `Dbr`, and the circuit
+  still answers after each request.
 
 ## Step 1B: external CA verification
 
@@ -267,15 +292,17 @@ release. The scripted peers and repeater stand-in remain useful automated tests.
   compared `78c0d1c` and `dd94601` from `0a1df1d`. Local and remote-tracking PVA refs
   matched then. Check the current tips before integrating. Preserve the client builder,
   repeater and CA feature gates in `src/lib.rs` and `src/utils.rs`. Recheck the automatic
-  merges in the provider and server against 1A. Adapt `Refuser::monitor_value` in
-  `tests/connection_tests.rs` to `(Value, Meta)` and gate the repeater binary on `ca`.
+  merges in the provider and server against 1A. The branch refuses to convert neutral metadata
+  to `GR` and `CTRL`, because they were stubs; connect it to the types fixed in 1A.5 to 1A.7.
+  Adapt `Refuser::monitor_value` in `tests/connection_tests.rs` to `(Value, Meta)`
+  and gate the repeater binary on `ca`.
 - [ ] **2.2 Reconcile documentation.** Verify the PVA plan and contributor guidance
   agree with this roadmap after integration. Document the monitor payload change for
   external providers and coordinate its release with the 3.7 migration if possible.
 - [ ] **2.3 Extend CI before merging to main.** Keep the default suite, add tests and
   Clippy with `--features pva`, and check `cargo check --no-default-features`. PVA still
   implies CA. Add independent CA and PVA builds when 3.7 removes that dependency.
-  *Done when* the combined tree passes these checks, including all four 1A tests in
+  *Done when* the combined tree passes these checks, including all the 1A tests in
   both test configurations. Merge that tree before starting 3.1.
 
 ## Step 3: the `no_std` core
@@ -340,6 +367,41 @@ against the tests and memory measurements.
   *Done when* one `store()` reaches monitors from two servers sharing a provider, and
   clearing a channel or losing a client leaves no subscription behind. (`ClearChannel` never
   cancels them today.)
+
+Settle 3.7a to 3.7c along with 3.7, as they affect the same interface. They build on `Meta` from
+`claude_pva`, which has the alarm, timestamp, display and control parts. The method names are
+proposals.
+
+- [ ] **3.7a Set metadata when building a PV**: description, units, precision, display limits,
+  control limits, alarm and warning limits, and enum choices. Add the alarm limits to `Meta`,
+  which does not have them. Decide what clients see for a limit that was not set; it should not
+  be the full range of the type. An automatic `_RBV` PV gets the same metadata. It is normally
+  fixed after this, but EPICS allows it to change, so do not make that impossible.
+  *Done when* `libca` reads back everything that CA can carry, for each numeric type and enums.
+- [ ] **3.7b Let the application set alarms**: `store_with_alarm(value, alarm)` updates both at
+  once, and `set_alarm(alarm)` changes only the alarm. Decide whether a plain `store()` keeps or
+  clears the alarm, and document it. The numeric `status` means different things in CA and PVA,
+  so store the cause in a neutral form and convert it for each. Only PVA can carry the message.
+  An automatic `_RBV` PV has the same alarm.
+  *Done when* a CA monitor sees an alarm raised and cleared without the value changing, and
+  `store_with_alarm` never shows the new value with the old alarm.
+- [ ] **3.7c Say what changed in each update**: any of value, alarm and property (metadata). CA
+  compares this with the subscriber's event mask, and PVA uses it to mark the changed fields
+  (PVA plan 2.9 marks all of them). An IOC sends the following, which we should match:
+
+  | Change | Subscribers notified |
+  |---|---|
+  | Value, with the same alarm severity | Value |
+  | Value, with a different alarm severity | Value and alarm |
+  | Metadata only | Property |
+
+  Check what an IOC does when only the alarm changes, as this was not tested. If a full queue
+  drops an update (3.6), carry its changes over to the next one, so that none are missed.
+  *Done when* subscribers for value, alarm and property each get only their own events.
+- [ ] **3.7d Optional: alarms from limits.** Set the alarm from the limits in 3.7a, only for PVs
+  that ask for it. Needs a severity for each limit, hysteresis, and a rule for combining this with
+  an alarm from 3.7b (normally, the most severe wins). Nothing else depends on this, so it can wait
+  until after step 5.
 - [ ] **3.8 Extract the CA server circuit and search responder:**
 
   ```rust
@@ -367,12 +429,14 @@ pipeline flow control. Keep only sanitized capture fixtures in Git.
 
 - [ ] **4.1 Messages, framing and values** (1.8, 1.9, 1.11). In the core, encode and
   decode structured values against their fields, including bitsets and partial updates.
-- [ ] **4.2 Normative types** (1.10), checked against the captures.
+- [ ] **4.2 Normative types** (1.10), checked against the captures. Fill in `alarm`, `display`,
+  `control` and `valueAlarm` from 3.7a and 3.7b, and the enum choices in `NTEnum`.
 - [ ] **4.3 Server circuit** (2.5 to 2.11), implementing `Circuit` from 3.8.
 - [ ] **4.4 tokio driver** (2.1 to 2.4, 2.12), sharing code with the CA one.
 - [ ] **4.5 Interop.** Run `pvget`, `pvput`, `pvmonitor`, `pvinfo` and `pvlist`, and the
   pvxs equivalents, against the example server.
-  *Done when* both toolsets pass, and one `store()` reaches `camonitor` and `pvmonitor`.
+  *Done when* both toolsets pass, one `store()` reaches `camonitor` and `pvmonitor`, and both
+  show the same alarm severity, units and limits.
 
 ## Step 5: Embassy server
 
@@ -404,8 +468,11 @@ The CA client moves first, so that the PVA client is written once, in the final 
   and resubscription, for either protocol. Include recognising from beacons that a server has
   appeared (1.11), but not the repeater, which only makes sense with an operating system.
 - [ ] **6.3 Make `Watcher` and `Subscription` protocol-neutral**, holding a neutral value with
-  its metadata.
-  *Done when* the desktop client runs on 6.1 to 6.3 and every step 1 test still passes.
+  its metadata. Let applications read the alarm, timestamp and metadata, which `Watcher` and
+  `Subscription` discard today. Subscribe to alarm changes as well as values, and fetch the
+  metadata on connecting, as CA value updates do not include it.
+  *Done when* a watcher sees an alarm change without a new value, the desktop client
+  runs on 6.1 to 6.3 and every step 1 test still passes.
 - [ ] **6.4 PVA client**: search, connection validation, get, put, monitor and introspection,
   with the same `ConnectionState`.
   *Done when* it works against `softIocPVA`, a pvxs server and our own server, and the step 1
@@ -431,7 +498,9 @@ The CA client moves first, so that the PVA client is written once, in the final 
 | 0.3, timestamps | Not stored as `SystemTime` | 3.3 |
 | 1.5, type registry | Incoming side gets a limit too | 3.4 |
 | 1.9, framing | In the core, not built on `tokio-util` | 4.1 |
+| 0.3, 1.10, metadata | Adds `valueAlarm`, and a way for applications to set metadata and alarms. The CA `GR` and `CTRL` fixes come first | 1A.5, 3.7a, 3.7b |
 | 1.10, normative types | Checked against captures; `pvget` needs the server | 4.2 |
+| 2.9, all fields marked as changed | Only the ones that changed | 3.7c |
 | 2.1, 2.6, server | On the core's `Circuit`, not a copy of the tokio loop | 4.3 |
 | 2.6, two-channel pull model | Replaced by `Monitor`. The reason for it still holds: the server decides when to read | 3.6 |
 | 3.5, richer provider trait | Not needed: `Provider` carries `Value` directly | 3.7 |
@@ -441,7 +510,10 @@ The CA client moves first, so that the PVA client is written once, in the final 
 ## Open questions
 
 - Which RP2040 board and network interface (Wi-Fi or wired)? Needed by 3.5a.
-- Where will the EPICS and pvxs tools run for interop tests? Needed before 4.1.
+- Where will the EPICS and pvxs tools run for interop tests? Needed before 4.1. For CA, the
+  `pyepics` and `epicscorelibs` packages from PyPI provide `libca` and an IOC, and were used to find
+  1A.5 to 1A.7. `p4p` should do the same for PVA, but failed to start on a machine without IPv6.
+- Should a plain `store()` keep or clear an alarm? Needed by 3.7b.
 
 ## Appendix: the `Monitor` prototype
 
