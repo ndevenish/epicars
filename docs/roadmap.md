@@ -57,6 +57,7 @@ For the release notes, as there is no changelog until 1C.3:
 - `Provider::cancel_monitor_value` is now also called when a client closes a channel or disconnects,
   and when the server stops.
 - Losing a client at the wrong moment no longer makes `ServerHandle::stop` and `join` panic.
+- A request for a channel that does not exist now gets an error, instead of a panic.
 - An error from `Provider::read_value` is now sent to the client, instead of disconnecting it.
 - Messages over 64 KB now work, in both the client and the server.
 - The client can read every `GR` and `CTRL` type, which used to panic. `DbrGraphics::Enum` now has

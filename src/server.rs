@@ -677,6 +677,23 @@ impl<L: Provider> Circuit<L> {
 
     async fn handle_message(&mut self, message: Message) -> Result<Vec<Message>, MessageError> {
         let id = self.id;
+        // Everything after this can rely on the channel existing
+        let uses_channel = match &message {
+            Message::EventAdd(msg) => Some(msg.server_id),
+            Message::EventCancel(msg) => Some(msg.server_id),
+            Message::ReadNotify(msg) => Some(msg.server_id),
+            Message::Write(msg) => Some(msg.server_id),
+            Message::WriteNotify(msg) => Some(msg.server_id),
+            _ => None,
+        };
+        if let Some(server_id) = uses_channel
+            && !self.channels.contains_key(&server_id)
+        {
+            error!("{id}: Client used channel {server_id}, which does not exist: {message:?}");
+            // This normally has the client's ID for the channel, but there is not one
+            let error = ECAError::new(ErrorCondition::BadChId, u32::MAX, message);
+            return Ok(vec![Message::ECAError(error)]);
+        }
         match message {
             Message::Echo => Ok(vec![Message::Echo]),
             Message::EventAdd(msg) => {
@@ -1021,7 +1038,7 @@ mod tests {
         dbr::{Dbr, DbrType},
         messages::{
             ClearChannel, ClientMessage, ErrorCondition, EventAdd, EventCancel, Message,
-            MessageError, MonitorMask, ReadNotify,
+            MessageError, MonitorMask, ReadNotify, Write, WriteNotify,
         },
         providers::{IntercomProvider, SubscriberId, intercom::Intercom},
         utils::test::{SubscriptionTracker, bare_test_client, test_server},
@@ -1435,6 +1452,71 @@ mod tests {
         let address = ("127.0.0.1", server.connection_port());
         drop(tokio::net::TcpStream::connect(address).await.unwrap());
         tokio::time::sleep(Duration::from_millis(50)).await;
+        server.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn using_an_unknown_channel_is_an_error() {
+        let mut provider = SubscriptionTracker::default();
+        let _pv = provider.inner.add_pv("TEST", 0i16).unwrap();
+        let server = test_server(provider.clone()).await;
+        let data_type: DbrType = "DBR_INT".parse().unwrap();
+        let (data_count, server_id, client_ioid, data) = (1, 99, 7, vec![0; 8]);
+        let requests: [Message; 5] = [
+            EventAdd {
+                data_type,
+                data_count,
+                server_id,
+                subscription_id: 5,
+                mask: MonitorMask::default(),
+            }
+            .into(),
+            EventCancel {
+                data_type,
+                data_count,
+                server_id,
+                subscription_id: 5,
+            }
+            .into(),
+            Message::ReadNotify(ReadNotify {
+                data_type,
+                data_count,
+                server_id,
+                client_ioid,
+            }),
+            Message::Write(Write {
+                data_type,
+                data_count,
+                server_id,
+                client_ioid,
+                data: data.clone(),
+            }),
+            Message::WriteNotify(WriteNotify {
+                data_type,
+                data_count,
+                server_id,
+                client_ioid,
+                data,
+            }),
+        ];
+        for request in requests {
+            let name = format!("{request:?}");
+            let (mut client, _) = subscribed_client(server.connection_port()).await;
+            client.send(request).await.unwrap();
+            let ClientMessage::ECAError(error) = next_message(&mut client).await else {
+                panic!("did not get an error for {name}");
+            };
+            assert_eq!(error.condition, ErrorCondition::BadChId, "{name}");
+            // Nothing else on the circuit is affected
+            client.send(Message::Echo).await.unwrap();
+            assert!(matches!(
+                next_message(&mut client).await,
+                ClientMessage::Echo
+            ));
+            assert_eq!(provider.open().len(), 2);
+            drop(client);
+            provider.wait_until_none_open().await;
+        }
         server.stop().await.unwrap();
     }
 }
