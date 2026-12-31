@@ -261,7 +261,7 @@ A failing test establishes the bug. Tick each item only after the fix passes.
 - [ ] **1A.3 Keep local watchers current.** Retain the latest store even with no receivers.
   *Done when* a first watcher and one created after all others dropped both agree with
   `load()` immediately and report connected.
-- [ ] **1A.4 Retain partially read frames.** Keep framing state across monitor wakeups.
+- [x] **1A.4 Retain partially read frames.** Keep framing state across monitor wakeups.
   *Done when* an Echo split across a monitor update still gets its reply on that circuit.
   Preserve the existing whole-frame test. Extend coverage to payload splits in 3.8.
 - [ ] **1A.5 Fix the `GR` and `CTRL` layout for floats and doubles.** Two bytes of padding are
