@@ -998,7 +998,11 @@ impl TryFrom<u16> for DbrType {
 impl From<DbrType> for u16 {
     fn from(value: DbrType) -> Self {
         match value {
-            DBR_CLASS_NAME => 38,
+            // There is only one of these, which is always a string whatever the PV is
+            DbrType {
+                category: DbrCategory::ClassName,
+                ..
+            } => 38,
             value => value.category as u16 * 7 + value.basic_type as u16,
         }
     }
