@@ -365,13 +365,22 @@ mod tests {
                 tokio::spawn(Repeater::bind(port).await.unwrap().run());
             }
             // The second has to share whatever repeater the first one uses
+            let search_ports = [unused_port().await, unused_port().await];
             let mut watchers = [
-                watcher(unused_port().await, port).await,
-                watcher(unused_port().await, port).await,
+                watcher(search_ports[0], port).await,
+                watcher(search_ports[1], port).await,
             ];
             // They might have to try registering again
             tokio::time::sleep(Duration::from_millis(1500)).await;
             let server = local_socket().await;
+            // Another test can be given the same port, so this has to ignore any searches
+            server.set_broadcast(true).unwrap();
+            for search_port in search_ports {
+                server
+                    .send_to(&search("STRAY"), (LOCAL_BROADCAST, search_port))
+                    .await
+                    .unwrap();
+            }
             let beacon = RsrvIsUp {
                 server_port: 1234,
                 ..Default::default()
@@ -388,7 +397,11 @@ mod tests {
                 server: SocketAddr::from((Ipv4Addr::LOCALHOST, 1234)),
             };
             for watcher in &mut watchers {
-                assert_eq!(next(watcher).await, expected);
+                let mut event = next(watcher).await;
+                while matches!(event, BroadcastEvent::Search { .. }) {
+                    event = next(watcher).await;
+                }
+                assert_eq!(event, expected);
             }
         }
     }
