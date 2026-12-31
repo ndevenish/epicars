@@ -81,7 +81,10 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
     /// Request setting up a subscription to a PV
     ///
     /// Updates arrive on the returned channel, but the server only reads it once woken by
-    /// the PV name being sent to `trigger`.
+    /// something being sent to `trigger`, which must happen after sending the update. The
+    /// server then checks every subscription, so it does not matter what the string is.
+    /// If `trigger` is full then there is no need to wait or try again, because the server
+    /// has yet to wake up.
     ///
     /// Returns the [`SubscriberId`] the implementation allocated for this subscription;
     /// the caller must hand that back to [`Provider::cancel_monitor_value`].

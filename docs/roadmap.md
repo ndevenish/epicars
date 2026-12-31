@@ -251,12 +251,12 @@ Keep [the four reproductions](roadmap-review.md#appendix-regression-patch) as re
 tests for 1A.1 to 1A.4. Items 1A.5 to 1A.7 were found later, and need failing tests first.
 A failing test establishes the bug. Tick each item only after the fix passes.
 
-- [ ] **1A.1 Deliver updates across PVs under load.** Keep `store()` synchronous. A full
+- [x] **1A.1 Deliver updates across PVs under load.** Keep `store()` synchronous. A full
   circuit queue of notifications for A must still let the server discover pending work for B.
   *Done when* a burst filling the queue for A followed by one store to B delivers B's
   new value without any further stores. Check the direct read and connection state too.
-- [ ] **1A.2 Deliver prefixed updates.** Preserve the external subscription name or route
-  by subscription identity. *Done when* subscribing to `PRE:A` for a provider exposing
+- [x] **1A.2 Deliver prefixed updates.** Do not depend on the name in the notification, as
+  the provider's own name has no prefix. *Done when* subscribing to `PRE:A` for a provider exposing
   `A` under `PRE:` returns both the initial value and the next update.
 - [ ] **1A.3 Keep local watchers current.** Retain the latest store even with no receivers.
   *Done when* a first watcher and one created after all others dropped both agree with
