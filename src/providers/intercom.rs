@@ -180,7 +180,7 @@ impl PV {
         let value = self.load_for_ca(None);
         // Now send off the new value to any listeners
         let _ = self.sender.send(value.clone());
-        let _ = self.watcher.send(Some(value));
+        self.watcher.send_replace(Some(value));
         // Send the "please look at" triggers, filtering out any that are dead
         self.triggers = self
             .triggers

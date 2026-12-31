@@ -10,6 +10,20 @@ use tokio::select;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::fmt::TestWriter;
 
+#[test]
+fn local_watcher_starts_with_latest_store_without_receivers() {
+    let mut provider = IntercomProvider::new();
+    let pv = provider.add_pv("A", 0i32).unwrap();
+    for value in [1, 2] {
+        // No receivers before the first store or after the previous watcher drops.
+        pv.store(value);
+        let watcher = pv.watch();
+        assert!(watcher.is_connected());
+        assert_eq!(pv.load(), value);
+        assert_eq!(watcher.borrow().unwrap(), value);
+    }
+}
+
 #[tokio::test]
 async fn test_events() {
     let _ = tracing_subscriber::fmt()
