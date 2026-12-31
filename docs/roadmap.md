@@ -52,6 +52,8 @@ For the release notes, as there is no changelog until 1C.3:
 - `get` can fail with `GetError::TimedOut`, and `put` with `PutError::TimedOut`. These types are
   now exported, and an exhaustive `match` on them would need the new case.
 - Messages over 64 KB now work, in both the client and the server.
+- The client can read every `GR` and `CTRL` type, which used to panic. `DbrGraphics::Enum` now has
+  the choices.
 
 ## Working rules
 
@@ -271,7 +273,7 @@ A failing test establishes the bug. Tick each item only after the fix passes.
   in `db_access.h`, and `libca` reads back the right value and limits.
 - [x] **1A.6 Send the upper control limit before the lower.** They are swapped for every type.
   *Done when* the tests for 1A.5 use different upper and lower limits, and pass.
-- [ ] **1A.7 Do not panic on `GR` and `CTRL` requests for strings and enums.** They reach a
+- [x] **1A.7 Do not panic on `GR` and `CTRL` requests for strings and enums.** They reach a
   `todo!()`: requesting `CTRL_STRING` from a string array PV drops that client's connection. For
   strings, both have the same layout as `STS_STRING`. For enums, send the list of choices, which
   is empty until 2A.1. The client has a `todo!()` for parsing every `GR` and `CTRL` type; parse them.

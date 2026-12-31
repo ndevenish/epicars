@@ -84,9 +84,9 @@ What this doesn't do (yet):
   an exhaustive test suite - this has not yet become a priority, but it may just be
   left as "good enough" until PVAccess becomes common eough that we don't need the
   CA interface any more.
-- Completely implement data types. Notably, `ENUM` types are not well handled, the
-  `CTRL` and `GR` data categories are not handled, and some of the precise behaviour
-  of `STR` have yet to be nailed down. These will be tackled when the use cases are
+- Completely implement data types. Notably, `ENUM` types are not well handled, there
+  is no way to set what is sent for the `CTRL` and `GR` data categories, and some of
+  the precise behaviour of `STR` have yet to be nailed down. These will be tackled when the use cases are
   better understood.
 - Work at all without tokio. There are ambition to make this flexible over
   async runtime, specifically [Embassy] for embedded usage, but the only evidence

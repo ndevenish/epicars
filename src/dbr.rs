@@ -18,8 +18,8 @@
 //! - [`DbrValue::Float`] ([`Vec<f32>`])
 //! - [`DbrValue::Double`] ([`Vec<f64>`])
 //! - [`DbrValue::Enum`] ([`u16`] by encoding) which is a special case - it reresents an
-//!   index of an array of `[[u8; 26]; 16]` string options, normally stored on
-//!   [`Dbr::Graphics`] but not yet implemented in this library.
+//!   index of an array of `[[u8; 26]; 16]` string options, stored on [`Dbr::Graphics`]
+//!   and [`Dbr::Control`]. There is not yet any way to set these for a PV.
 //! - [`DbrValue::String`] - natively in CA this is a `[u8; 40]`, but for interchange
 //!   here is represented by [`Vec<String>`], and is converted back and forth to
 //!   fixed-length as required for communication. There is minimal support for
@@ -38,10 +38,11 @@
 //!   to the data.
 //! - [`Dbr::Time`] - All of the information from [`Dbr::Status`], but with associated
 //!   timestamp information.
-//! - [`Dbr::Graphics`] - In CA, this controls information about the represented value
-//!   e.g. units, limits. **This is currently unimplemented**.
-//! - [`Dbr::Control`] - This can be used to fetch enum values, but further uses are
-//!   unclear. **This is currently unimplemented**.
+//! - [`Dbr::Graphics`] - Information about the represented value, e.g. units and limits.
+//!   For an enum, this is the name of each value. **There is not yet any way to set these
+//!   for a PV**, so the server sends defaults.
+//! - [`Dbr::Control`] - All of the information from [`Dbr::Graphics`], and for numbers, the
+//!   limits on what can be written.
 //!
 //! In addition, there are four not-generically typed DBR Kinds:
 //! - `Dbr::PutAckT` - Alert related, unimplemented
@@ -57,7 +58,8 @@
 //!     https://docs.epics-controls.org/en/latest/internal/ca_protocol.html#payload-data-types
 //!
 use nom::{
-    Parser,
+    IResult, Parser,
+    bytes::complete::take,
     multi::count,
     number::complete::{be_f32, be_f64, be_i8, be_i16, be_i32, be_u16, be_u32},
 };
@@ -98,6 +100,14 @@ fn string_to_fixed_length_bytes(value: &str, max_length: usize) -> Vec<u8> {
         }
     }
     buffer
+}
+
+/// Read a string from a fixed-length field, which ends early if there is a null
+///
+/// Servers can send any bytes here, and are often not using UTF-8.
+fn string_from_fixed_length_bytes(data: &[u8]) -> String {
+    let length = data.iter().position(|&c| c == 0x00).unwrap_or(data.len());
+    String::from_utf8_lossy(&data[..length]).into_owned()
 }
 
 /// Represent actual data transferred over CA
@@ -363,11 +373,7 @@ impl DbrValue {
             }
             DbrBasicType::String => Ok(DbrValue::String(
                 data.chunks(40)
-                    .map(|d| {
-                        // Servers can send any bytes here, and are often not using UTF-8
-                        let strlen = d.iter().position(|&c| c == 0x00).unwrap_or(d.len());
-                        String::from_utf8_lossy(&d[0..strlen]).into_owned()
-                    })
+                    .map(string_from_fixed_length_bytes)
                     .take(item_count)
                     .collect(),
             )),
@@ -605,7 +611,7 @@ impl_default_record_type!(Vec<f32>, "aao");
 impl_default_record_type!(Vec<f64>, "aao");
 impl_default_record_type!(Vec<String>, "stringout");
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Limits<T: num_traits::Bounded + ToBytes> {
     display_limits: (T, T),
     alarm_limits: (T, T),
@@ -623,6 +629,27 @@ impl<T: Bounded + ToBytes> Limits<T> {
             .flat_map(|v| v.to_be_bytes().as_ref().to_vec())
             .collect()
     }
+
+    /// The reverse of [`Limits::to_be_bytes`], given how to parse a single number
+    fn parse<'a>(
+        mut number: impl FnMut(&'a [u8]) -> IResult<&'a [u8], T>,
+        data: &'a [u8],
+    ) -> IResult<&'a [u8], Self> {
+        let (data, display_upper) = number(data)?;
+        let (data, display_lower) = number(data)?;
+        let (data, alarm_upper) = number(data)?;
+        let (data, warning_upper) = number(data)?;
+        let (data, warning_lower) = number(data)?;
+        let (data, alarm_lower) = number(data)?;
+        Ok((
+            data,
+            Self {
+                display_limits: (display_lower, display_upper),
+                alarm_limits: (alarm_lower, alarm_upper),
+                warning_limits: (warning_lower, warning_upper),
+            },
+        ))
+    }
 }
 impl<T: Bounded + ToBytes> Default for Limits<T> {
     fn default() -> Self {
@@ -634,9 +661,12 @@ impl<T: Bounded + ToBytes> Default for Limits<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DbrGraphics {
-    Enum,
+    Enum {
+        /// The name of each value. CA only allows 16 of these, of up to 25 bytes.
+        choices: Vec<String>,
+    },
     String,
     Char {
         units: String,
@@ -665,8 +695,10 @@ pub enum DbrGraphics {
 impl DbrGraphics {
     fn default_for(kind: DbrBasicType) -> Self {
         match kind {
-            DbrBasicType::String => todo!(),
-            DbrBasicType::Enum => todo!(),
+            DbrBasicType::String => DbrGraphics::String,
+            DbrBasicType::Enum => DbrGraphics::Enum {
+                choices: Vec::new(),
+            },
             DbrBasicType::Int => DbrGraphics::Int {
                 units: String::new(),
                 limits: Limits::default(),
@@ -693,8 +725,20 @@ impl DbrGraphics {
     }
     fn to_bytes(&self) -> Vec<u8> {
         match self {
-            DbrGraphics::Enum => todo!(),
-            DbrGraphics::String => todo!(),
+            DbrGraphics::Enum { choices } => {
+                let choices = &choices[..choices.len().min(MAX_ENUM_STATES)];
+                let mut out = (choices.len() as u16).to_be_bytes().to_vec();
+                for choice in choices {
+                    let mut choice = string_to_fixed_length_bytes(choice, MAX_ENUM_STRING_SIZE);
+                    choice.resize(MAX_ENUM_STRING_SIZE, 0u8);
+                    out.append(&mut choice);
+                }
+                // There is always space for all of them
+                out.resize(2 + MAX_ENUM_STATES * MAX_ENUM_STRING_SIZE, 0u8);
+                out
+            }
+            // There is nothing else to say about strings
+            DbrGraphics::String => Vec::new(),
             DbrGraphics::Char { units, limits } => Self::numeric_to_bytes(None, units, limits),
             DbrGraphics::Int { units, limits } => Self::numeric_to_bytes(None, units, limits),
             DbrGraphics::Long { units, limits } => Self::numeric_to_bytes(None, units, limits),
@@ -730,11 +774,78 @@ impl DbrGraphics {
         out.append(&mut limits.to_be_bytes());
         out
     }
+
+    fn parse(kind: DbrBasicType, data: &[u8]) -> IResult<&[u8], Self> {
+        fn units(data: &[u8]) -> IResult<&[u8], String> {
+            let (data, units) = take(MAX_UNITS_SIZE)(data)?;
+            Ok((data, string_from_fixed_length_bytes(units)))
+        }
+        fn precision(data: &[u8]) -> IResult<&[u8], i16> {
+            let (data, precision) = be_i16(data)?;
+            let (data, _padding) = take(2usize)(data)?;
+            Ok((data, precision))
+        }
+
+        Ok(match kind {
+            DbrBasicType::String => (data, DbrGraphics::String),
+            DbrBasicType::Enum => {
+                let (data, used) = be_u16(data)?;
+                let (data, choices) = take(MAX_ENUM_STATES * MAX_ENUM_STRING_SIZE)(data)?;
+                let choices = choices
+                    .chunks(MAX_ENUM_STRING_SIZE)
+                    .take(used as usize)
+                    .map(string_from_fixed_length_bytes)
+                    .collect();
+                (data, DbrGraphics::Enum { choices })
+            }
+            DbrBasicType::Char => {
+                let (data, units) = units(data)?;
+                let (data, limits) = Limits::parse(be_i8, data)?;
+                (data, DbrGraphics::Char { units, limits })
+            }
+            DbrBasicType::Int => {
+                let (data, units) = units(data)?;
+                let (data, limits) = Limits::parse(be_i16, data)?;
+                (data, DbrGraphics::Int { units, limits })
+            }
+            DbrBasicType::Long => {
+                let (data, units) = units(data)?;
+                let (data, limits) = Limits::parse(be_i32, data)?;
+                (data, DbrGraphics::Long { units, limits })
+            }
+            DbrBasicType::Float => {
+                let (data, precision) = precision(data)?;
+                let (data, units) = units(data)?;
+                let (data, limits) = Limits::parse(be_f32, data)?;
+                (
+                    data,
+                    DbrGraphics::Float {
+                        units,
+                        limits,
+                        precision,
+                    },
+                )
+            }
+            DbrBasicType::Double => {
+                let (data, precision) = precision(data)?;
+                let (data, units) = units(data)?;
+                let (data, limits) = Limits::parse(be_f64, data)?;
+                (
+                    data,
+                    DbrGraphics::Double {
+                        units,
+                        limits,
+                        precision,
+                    },
+                )
+            }
+        })
+    }
 }
 /// The lowest and highest values that can be written, in that order.
 ///
 /// CA sends these the other way around.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DbrControl {
     Enum,
     String,
@@ -748,8 +859,8 @@ pub enum DbrControl {
 impl DbrControl {
     fn default_for(kind: DbrBasicType) -> Self {
         match kind {
-            DbrBasicType::String => todo!(),
-            DbrBasicType::Enum => todo!(),
+            DbrBasicType::String => DbrControl::String,
+            DbrBasicType::Enum => DbrControl::Enum,
             DbrBasicType::Int => DbrControl::Int(i16::MIN, i16::MAX),
             DbrBasicType::Float => DbrControl::Float(f32::MIN, f32::MAX),
             DbrBasicType::Char => DbrControl::Char(i8::MIN, i8::MAX),
@@ -759,14 +870,40 @@ impl DbrControl {
     }
     fn to_be_bytes(&self) -> Vec<u8> {
         match self {
-            DbrControl::Enum => todo!(),
-            DbrControl::String => todo!(),
+            // These have no limits, so are the same as for Graphics
+            DbrControl::Enum | DbrControl::String => Vec::new(),
             DbrControl::Char(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
             DbrControl::Int(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
             DbrControl::Long(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
             DbrControl::Float(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
             DbrControl::Double(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
         }
+    }
+    fn parse(kind: DbrBasicType, data: &[u8]) -> IResult<&[u8], Self> {
+        Ok(match kind {
+            DbrBasicType::String => (data, DbrControl::String),
+            DbrBasicType::Enum => (data, DbrControl::Enum),
+            DbrBasicType::Char => {
+                let (data, (u, l)) = (be_i8, be_i8).parse(data)?;
+                (data, DbrControl::Char(l, u))
+            }
+            DbrBasicType::Int => {
+                let (data, (u, l)) = (be_i16, be_i16).parse(data)?;
+                (data, DbrControl::Int(l, u))
+            }
+            DbrBasicType::Long => {
+                let (data, (u, l)) = (be_i32, be_i32).parse(data)?;
+                (data, DbrControl::Long(l, u))
+            }
+            DbrBasicType::Float => {
+                let (data, (u, l)) = (be_f32, be_f32).parse(data)?;
+                (data, DbrControl::Float(l, u))
+            }
+            DbrBasicType::Double => {
+                let (data, (u, l)) = (be_f64, be_f64).parse(data)?;
+                (data, DbrControl::Double(l, u))
+            }
+        })
     }
 }
 /// Basic DBR Data types, independent of category
@@ -945,14 +1082,14 @@ impl FromStr for DbrType {
 }
 
 /// Represent alarm status of the record
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub status: i16,
     pub severity: i16,
 }
 
 /// Structured unit of exchange for records in the CA protocol
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Dbr {
     /// Value only, with no metadata
     Basic(DbrValue),
@@ -1053,14 +1190,11 @@ impl Dbr {
         data_count: usize,
         data: &[u8],
     ) -> Result<Dbr, nom::Err<nom::error::Error<&[u8]>>> {
-        if data_type.category == DbrCategory::Control {
-            todo!("Don't understand CTRL structure usage well enough to parse yet");
-        }
-        if data_type.category == DbrCategory::Graphics {
-            todo!("Don't understand GR structure usage well enough to parse yet");
-        }
-
-        let (data, status) = if data_type.category != DbrCategory::Basic {
+        let has_status = !matches!(
+            data_type.category,
+            DbrCategory::Basic | DbrCategory::ClassName
+        );
+        let (data, status) = if has_status {
             let (d, (status, severity)) = (be_i16, be_i16).parse(data)?;
             (d, Some(Status { status, severity }))
         } else {
@@ -1081,8 +1215,22 @@ impl Dbr {
             (data, None)
         };
 
+        let (data, graphics) = match data_type.category {
+            DbrCategory::Graphics | DbrCategory::Control => {
+                let (data, graphics) = DbrGraphics::parse(data_type.basic_type, data)?;
+                (data, Some(graphics))
+            }
+            _ => (data, None),
+        };
+        let (data, control) = if data_type.category == DbrCategory::Control {
+            let (data, control) = DbrControl::parse(data_type.basic_type, data)?;
+            (data, Some(control))
+        } else {
+            (data, None)
+        };
+
         // Offset the read buffer to account for metadata padding
-        let (data, _) = nom::bytes::complete::take(data_type.get_metadata_padding())(data)?;
+        let (data, _) = take(data_type.get_metadata_padding())(data)?;
         let value = DbrValue::decode_value(data_type.basic_type, data_count, data)?;
 
         Ok(match data_type.category {
@@ -1096,8 +1244,17 @@ impl Dbr {
                 timestamp: timestamp.unwrap(),
                 value,
             },
-            DbrCategory::Graphics => todo!(),
-            DbrCategory::Control => todo!(),
+            DbrCategory::Graphics => Dbr::Graphics {
+                status: status.unwrap(),
+                graphics: graphics.unwrap(),
+                value,
+            },
+            DbrCategory::Control => Dbr::Control {
+                status: status.unwrap(),
+                graphics: graphics.unwrap(),
+                control: control.unwrap(),
+                value,
+            },
             DbrCategory::ClassName => Dbr::ClassName(value),
         })
     }
@@ -1147,95 +1304,54 @@ impl Dbr {
         Ok(real_elems)
     }
 
+    /// Convert to another type of value, and a different set of metadata
+    ///
+    /// Anything that this does not have is given a default. That includes units and limits
+    /// if the type of the value is changing, as those are not converted.
     pub fn convert_to(&self, dbr_type: DbrType) -> Result<Dbr, ErrorCondition> {
         let value = self.value().convert_to(dbr_type.basic_type)?;
-        // First handle category changes - we can do this for some but not all
-        Ok(match self {
-            Dbr::Basic(_) => match dbr_type.category {
-                DbrCategory::Basic => Dbr::Basic(value),
-                DbrCategory::Status => Dbr::Status {
-                    status: Status::default(),
-                    value,
-                },
-                DbrCategory::Time => Dbr::Time {
-                    status: Status::default(),
-                    timestamp: SystemTime::now(),
-                    value,
-                },
-                DbrCategory::Graphics => Dbr::Graphics {
-                    status: Status::default(),
-                    graphics: DbrGraphics::default_for(value.get_type()),
-                    value,
-                },
-                DbrCategory::Control => Dbr::Control {
-                    status: Status::default(),
-                    graphics: DbrGraphics::default_for(value.get_type()),
-                    control: DbrControl::default_for(value.get_type()),
-                    value,
-                },
-                _ => return Err(ErrorCondition::NoConvert),
-            },
-            Dbr::Status { status, .. } => match dbr_type.category {
-                DbrCategory::Basic => Dbr::Basic(value),
-                DbrCategory::Status => Dbr::Status {
-                    status: *status,
-                    value,
-                },
-                DbrCategory::Time => Dbr::Time {
-                    status: *status,
-                    timestamp: SystemTime::now(),
-                    value,
-                },
-                DbrCategory::Graphics => Dbr::Graphics {
-                    status: *status,
-                    graphics: DbrGraphics::default_for(value.get_type()),
-                    value,
-                },
-                DbrCategory::Control => Dbr::Control {
-                    status: *status,
-                    graphics: DbrGraphics::default_for(value.get_type()),
-                    control: DbrControl::default_for(value.get_type()),
-                    value,
-                },
-                _ => return Err(ErrorCondition::NoConvert),
-            },
-            Dbr::Time {
-                status,
-                timestamp: ts,
-                value: _,
-            } => match dbr_type.category {
-                DbrCategory::Basic => Dbr::Basic(value),
-                DbrCategory::Status => Dbr::Status {
-                    status: *status,
-                    value,
-                },
-                DbrCategory::Time => Dbr::Time {
-                    status: *status,
-                    timestamp: *ts,
-                    value,
-                },
-                DbrCategory::Graphics => Dbr::Graphics {
-                    status: *status,
-                    graphics: DbrGraphics::default_for(value.get_type()),
-                    value,
-                },
-                DbrCategory::Control => Dbr::Control {
-                    status: *status,
-                    graphics: DbrGraphics::default_for(value.get_type()),
-                    control: DbrControl::default_for(value.get_type()),
-                    value,
-                },
-                _ => return Err(ErrorCondition::NoConvert),
-            },
-            Dbr::Graphics { .. } => {
-                todo!("Implemented Graphics but don't need to convert from, yet")
+        // ClassName isn't a normal form of data, so cannot be converted
+        if matches!(self, Dbr::ClassName(_)) || dbr_type.category == DbrCategory::ClassName {
+            return match (self, dbr_type.category) {
+                (Dbr::ClassName(_), DbrCategory::ClassName) => Ok(Dbr::ClassName(value)),
+                _ => Err(ErrorCondition::NoConvert),
+            };
+        }
+
+        let status = self.status().unwrap_or_default();
+        let same_type = self.value().get_type() == dbr_type.basic_type;
+        let graphics = || match self {
+            Dbr::Graphics { graphics, .. } | Dbr::Control { graphics, .. } if same_type => {
+                graphics.clone()
             }
-            Dbr::Control { .. } => todo!("Implemented Control but don't need to convert from, yet"),
-            // ClassName cannot be converted as it isn't a normal form of data
-            Dbr::ClassName(_) => match dbr_type.category {
-                DbrCategory::ClassName => Dbr::ClassName(value),
-                _ => return Err(ErrorCondition::NoConvert),
+            _ => DbrGraphics::default_for(dbr_type.basic_type),
+        };
+        Ok(match dbr_type.category {
+            DbrCategory::Basic => Dbr::Basic(value),
+            DbrCategory::Status => Dbr::Status { status, value },
+            DbrCategory::Time => Dbr::Time {
+                status,
+                timestamp: match self {
+                    Dbr::Time { timestamp, .. } => *timestamp,
+                    _ => SystemTime::now(),
+                },
+                value,
             },
+            DbrCategory::Graphics => Dbr::Graphics {
+                status,
+                graphics: graphics(),
+                value,
+            },
+            DbrCategory::Control => Dbr::Control {
+                status,
+                graphics: graphics(),
+                control: match self {
+                    Dbr::Control { control, .. } if same_type => control.clone(),
+                    _ => DbrControl::default_for(dbr_type.basic_type),
+                },
+                value,
+            },
+            DbrCategory::ClassName => unreachable!("handled above"),
         })
     }
 }
@@ -1492,4 +1608,193 @@ mod tests {
     test_numeric_layout!(long_metadata_layout, Long, i32, [], [36, 44]);
     test_numeric_layout!(float_metadata_layout, Float, f32, [precision: [0, 4, 0, 0]], [40, 48]);
     test_numeric_layout!(double_metadata_layout, Double, f64, [precision: [0, 4, 0, 0]], [64, 80]);
+
+    /// One of every combination of type and category, without any default values
+    fn every_dbr() -> Vec<Dbr> {
+        fn limits<T: Bounded + ToBytes + From<i8>>() -> Limits<T> {
+            Limits {
+                display_limits: ((-10).into(), 10.into()),
+                alarm_limits: ((-8).into(), 8.into()),
+                warning_limits: ((-6).into(), 6.into()),
+            }
+        }
+        let units = "mm".to_string();
+        let choices = vec!["Off".to_string(), "On".to_string()];
+        let types = [
+            (
+                DbrValue::String(vec!["one".to_string(), "two".to_string()]),
+                DbrGraphics::String,
+                DbrControl::String,
+            ),
+            (
+                DbrValue::Enum(1),
+                DbrGraphics::Enum { choices },
+                DbrControl::Enum,
+            ),
+            (
+                DbrValue::Char(vec![1, 2]),
+                DbrGraphics::Char {
+                    units: units.clone(),
+                    limits: limits(),
+                },
+                DbrControl::Char(-9, 9),
+            ),
+            (
+                DbrValue::Int(vec![1, 2]),
+                DbrGraphics::Int {
+                    units: units.clone(),
+                    limits: limits(),
+                },
+                DbrControl::Int(-9, 9),
+            ),
+            (
+                DbrValue::Long(vec![1, 2]),
+                DbrGraphics::Long {
+                    units: units.clone(),
+                    limits: limits(),
+                },
+                DbrControl::Long(-9, 9),
+            ),
+            (
+                DbrValue::Float(vec![1.5, 2.5]),
+                DbrGraphics::Float {
+                    units: units.clone(),
+                    limits: limits(),
+                    precision: 4,
+                },
+                DbrControl::Float(-9.0, 9.0),
+            ),
+            (
+                DbrValue::Double(vec![1.5, 2.5]),
+                DbrGraphics::Double {
+                    units,
+                    limits: limits(),
+                    precision: 4,
+                },
+                DbrControl::Double(-9.0, 9.0),
+            ),
+        ];
+        let status = Status {
+            status: 3,
+            severity: 2,
+        };
+        let mut dbrs = vec![Dbr::ClassName(DbrValue::String(vec!["ao".to_string()]))];
+        for (value, graphics, control) in types {
+            dbrs.push(Dbr::Basic(value.clone()));
+            dbrs.push(Dbr::Status {
+                status,
+                value: value.clone(),
+            });
+            dbrs.push(Dbr::Time {
+                status,
+                timestamp: UNIX_EPOCH + Duration::new(1741731609, 123456789),
+                value: value.clone(),
+            });
+            dbrs.push(Dbr::Graphics {
+                status,
+                graphics: graphics.clone(),
+                value: value.clone(),
+            });
+            dbrs.push(Dbr::Control {
+                status,
+                graphics,
+                control,
+                value,
+            });
+        }
+        dbrs
+    }
+
+    #[test]
+    fn every_type_round_trips() {
+        // From `dbr_size` in EPICS, which is for a single value
+        let sizes = [
+            40, 2, 4, 2, 1, 4, 8, // Basic
+            44, 6, 8, 6, 6, 8, 16, // Status
+            52, 16, 16, 16, 16, 16, 24, // Time
+            44, 26, 44, 424, 20, 40, 72, // Graphics
+            44, 30, 52, 424, 22, 48, 88, // Control
+        ];
+        let mut seen = Vec::new();
+        for dbr in every_dbr() {
+            let kind = dbr.data_type();
+            let code: u16 = kind.into();
+            let (count, bytes) = dbr.to_bytes(None);
+            if kind != DBR_CLASS_NAME {
+                let one = dbr.value().to_bytes(None).1.len() / count;
+                assert_eq!(
+                    bytes.len() - one * (count - 1),
+                    sizes[code as usize],
+                    "{kind:?}"
+                );
+            }
+            assert_eq!(Dbr::from_bytes(kind, count, &bytes).unwrap(), dbr);
+            seen.push(code);
+        }
+        seen.sort();
+        assert_eq!(seen, (0..35).chain([38]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_type_converts_to_every_category() {
+        for dbr in every_dbr() {
+            for category in 0..5 {
+                let kind = DbrType::new(dbr.value().get_type(), category.try_into().unwrap());
+                match dbr.convert_to(kind) {
+                    Ok(new) => {
+                        assert_eq!(new.data_type(), kind);
+                        assert_eq!(new.value(), dbr.value());
+                        if kind == dbr.data_type() {
+                            assert_eq!(new, dbr);
+                        }
+                    }
+                    Err(e) => assert_eq!(dbr.data_type(), DBR_CLASS_NAME, "{kind:?}: {e}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enum_metadata_layout() {
+        let encode = |choices: Vec<String>| {
+            let graphics = DbrGraphics::Enum { choices };
+            graphics.to_bytes()
+        };
+        assert_eq!(encode(Vec::new()), [0; 2 + 16 * 26]);
+
+        let mut expected = vec![0u8; 2 + 16 * 26];
+        expected[1] = 2;
+        expected[2..5].copy_from_slice(b"Off");
+        // The last byte is always null
+        expected[28..28 + 25].fill(b'x');
+        assert_eq!(encode(vec!["Off".to_string(), "x".repeat(40)]), expected);
+
+        // Any that do not fit are left out
+        let too_many = encode(vec!["x".to_string(); 20]);
+        assert_eq!((too_many.len(), too_many[1]), (2 + 16 * 26, 16));
+    }
+
+    /// Servers can send anything here, so it must not panic
+    #[test]
+    fn invalid_metadata() {
+        for dbr in every_dbr() {
+            let (count, bytes) = dbr.to_bytes(None);
+            for length in 0..bytes.len() {
+                let _ = Dbr::from_bytes(dbr.data_type(), count, &bytes[..length]);
+            }
+        }
+        for count in [-1i16, 17, i16::MAX] {
+            let mut bytes = vec![0u8; 424];
+            bytes[4..6].copy_from_slice(&count.to_be_bytes());
+            let dbr = Dbr::from_bytes("GR_ENUM".parse().unwrap(), 1, &bytes).unwrap();
+            let Dbr::Graphics {
+                graphics: DbrGraphics::Enum { choices },
+                ..
+            } = dbr
+            else {
+                panic!("Not an enum: {dbr:?}");
+            };
+            assert!(choices.len() <= MAX_ENUM_STATES);
+        }
+    }
 }
