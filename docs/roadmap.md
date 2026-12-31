@@ -59,6 +59,9 @@ For the release notes, as there is no changelog until 1C.3:
 - Losing a client at the wrong moment no longer makes `ServerHandle::stop` and `join` panic.
 - Stopping a server, or dropping its `ServerHandle`, no longer cancels the token that was given to
   `ServerBuilder::cancellation_token`. Cancelling the token still stops the server.
+- The default record type (`DBR_CLASS_NAME`) of a PV is now the same from `add_pv` as from
+  `build_pv`, and is an array type for every array. `add_pv` needs its type to implement
+  `DefaultEpicsClass`, as `build_pv(...).build()` already did.
 - A request for a channel that does not exist now gets an error, instead of a panic.
 - An error from `Provider::read_value` is now sent to the client, instead of disconnecting it.
 - Messages over 64 KB now work, in both the client and the server.

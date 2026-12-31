@@ -606,12 +606,12 @@ impl_default_record_type!(f32, "ao");
 impl_default_record_type!(f64, "ao");
 impl_default_record_type!(String, "waveform");
 
-impl_default_record_type!(Vec<i8>, "longout");
-impl_default_record_type!(Vec<i16>, "longout");
-impl_default_record_type!(Vec<i32>, "longout");
+impl_default_record_type!(Vec<i8>, "waveform");
+impl_default_record_type!(Vec<i16>, "waveform");
+impl_default_record_type!(Vec<i32>, "waveform");
 impl_default_record_type!(Vec<f32>, "aao");
 impl_default_record_type!(Vec<f64>, "aao");
-impl_default_record_type!(Vec<String>, "stringout");
+impl_default_record_type!(Vec<String>, "waveform");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limits<T: num_traits::Bounded + ToBytes> {

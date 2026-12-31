@@ -489,20 +489,10 @@ impl IntercomProvider {
         initial_value: T,
     ) -> Result<Intercom<T>, PVAlreadyExists>
     where
-        T: TryFrom<DbrValue> + for<'a> TryFrom<&'a DbrValue> + Clone + Default,
+        T: TryFrom<DbrValue> + for<'a> TryFrom<&'a DbrValue> + Clone + Default + DefaultEpicsClass,
         DbrValue: From<T>,
     {
-        let pv = Arc::new(Mutex::new({
-            let pv = PV {
-                name: name.to_owned(),
-                value: DbrValue::from(initial_value),
-                ..Default::default()
-            };
-            // Set the initial watcher value
-            pv.watcher.send_replace(Some(pv.load_for_ca(None)));
-            pv
-        }));
-        self.register_pv(pv, false, false)
+        self.build_pv(name, initial_value).build()
     }
 
     /// Create a [PVBuilder] for customisation
@@ -795,5 +785,48 @@ mod tests {
             let answer = receive(Some(Message::Echo)).await;
             assert!(matches!(answer, ClientMessage::Echo), "{answer:?}");
         }
+    }
+
+    /// However a PV is added, clients are told that it is a type of record that could hold it
+    #[test]
+    fn record_type_matches_the_value() {
+        fn check<T>(value: T, expected: &str)
+        where
+            T: TryFrom<DbrValue>
+                + for<'a> TryFrom<&'a DbrValue>
+                + Clone
+                + Default
+                + crate::dbr::DefaultEpicsClass,
+            DbrValue: From<T>,
+        {
+            let mut provider = IntercomProvider::new();
+            let _added = provider.add_pv("ADDED", value.clone()).unwrap();
+            let _built = provider.build_pv("BUILT", value).build().unwrap();
+            for name in ["ADDED", "BUILT"] {
+                let record_type = provider
+                    .read_value(name, Some(crate::dbr::DBR_CLASS_NAME))
+                    .unwrap()
+                    .take_value();
+                assert_eq!(
+                    record_type,
+                    DbrValue::String(vec![expected.to_string()]),
+                    "{name} with a {}",
+                    std::any::type_name::<T>()
+                );
+            }
+        }
+        check(true, "bo");
+        check(1i8, "longout");
+        check(1i16, "longout");
+        check(1i32, "longout");
+        check(1f32, "ao");
+        check(1f64, "ao");
+        check("text".to_string(), "waveform");
+        check(vec![1i8], "waveform");
+        check(vec![1i16], "waveform");
+        check(vec![1i32], "waveform");
+        check(vec![1f32], "aao");
+        check(vec![1f64], "aao");
+        check(vec!["text".to_string()], "waveform");
     }
 }
