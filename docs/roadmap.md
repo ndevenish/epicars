@@ -84,6 +84,7 @@ cargo check -p epicars-core --target thumbv8m.main-none-eabihf
 | Atomics and `Arc` come from `portable-atomic` with `critical-section` on microcontrollers | Neither target has `AtomicU64`; `thumbv6m` has no `Arc`. **Never enable its single-core option: the RP2040 has two cores** |
 | Alarms and metadata belong to the PV and travel with its value, not in separate PVs | Both protocols work this way, so one model serves both |
 | An alarm stays until the application clears it | A routine update must not hide a fault |
+| No support for acknowledging alarms | PVA's standard alarm structure has no field for it, and alarm handlers such as the Phoebus alarm server keep their own record. Can be added later for CA if needed |
 | The application sets alarms. Deriving them from limits is optional, and comes later | Avoids rebuilding the EPICS record system |
 | A `Client` speaks one protocol, chosen when it is built; both kinds return the same `Watcher` | Searching both needs a rule for PVs that answer on both. Left for later |
 
