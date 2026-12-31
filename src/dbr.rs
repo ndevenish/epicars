@@ -474,6 +474,7 @@ impl TryFrom<DbrValue> for String {
                     .collect();
                 Ok(String::from_utf8(as_unsigned).map_err(|_| ErrorCondition::NoConvert)?)
             }
+            DbrValue::String(items) => items.into_iter().next().ok_or(ErrorCondition::NoConvert),
             _ => Err(ErrorCondition::NoConvert),
         }
     }
@@ -491,6 +492,7 @@ impl TryFrom<&DbrValue> for String {
                     .collect();
                 Ok(String::from_utf8(as_unsigned).map_err(|_| ErrorCondition::NoConvert)?)
             }
+            DbrValue::String(items) => items.first().cloned().ok_or(ErrorCondition::NoConvert),
             _ => Err(ErrorCondition::NoConvert),
         }
     }
@@ -1429,6 +1431,15 @@ mod tests {
             .to_bytes(None);
         assert_eq!(out_data.len(), example_packet.len());
         assert_eq!(out_data, example_packet);
+    }
+
+    /// A string PV gives a `String`, as well as the `Char` arrays that are used for long ones
+    #[test]
+    fn test_string_from_string_value() {
+        let value = DbrValue::String(vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(String::try_from(&value).unwrap(), "first");
+        assert_eq!(String::try_from(value).unwrap(), "first");
+        assert!(String::try_from(DbrValue::String(vec![])).is_err());
     }
 
     #[test]
