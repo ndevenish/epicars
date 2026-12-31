@@ -59,7 +59,7 @@ impl Default for SubscriberId {
 ///     dbr::{Dbr, DbrBasicType, DbrType, DbrValue},
 ///     providers::{Access, ErrorCondition, MonitorMask, SubscriberId},
 /// };
-/// use tokio::sync::{broadcast, mpsc::{self, error::TrySendError}};
+/// use tokio::sync::{broadcast, mpsc};
 ///
 /// #[derive(Clone)]
 /// struct Setpoint {
@@ -107,13 +107,10 @@ impl Default for SubscriberId {
 ///
 ///         // Send the update first, and only then wake up the servers to read it
 ///         let _ = self.updates.send(Dbr::Basic(value.into()));
-///         self.triggers.lock().unwrap().retain(|_, trigger| {
-///             // Forget any clients that have disconnected
-///             !matches!(
-///                 trigger.try_send("SETPOINT".to_string()),
-///                 Err(TrySendError::Closed(_))
-///             )
-///         });
+///         for trigger in self.triggers.lock().unwrap().values() {
+///             // If this is full then the server has yet to wake up, so will see the update
+///             let _ = trigger.try_send("SETPOINT".to_string());
+///         }
 ///         Ok(())
 ///     }
 ///
@@ -227,9 +224,9 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
 
     /// Tear down a subscription previously returned by [`Provider::monitor_value`].
     ///
-    /// Currently, this is only called if the client asks to unsubscribe, and not if it closes
-    /// the channel or disconnects. Once it has disconnected, sending to its `trigger` returns
-    /// an error, so forget the subscription then.
+    /// This is called once for each subscription, whether the client unsubscribed, closed the
+    /// channel or disconnected, or the server is stopping. A client that reconnects gets a new
+    /// subscription, which can be before the old one is cancelled.
     #[allow(unused_variables)]
     fn cancel_monitor_value(
         &mut self,

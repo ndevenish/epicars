@@ -159,20 +159,26 @@ where
 pub mod test {
     use core::panic;
     use std::{
+        collections::HashSet,
         net::SocketAddr,
         pin::Pin,
+        sync::{Arc, Mutex},
         task::{Context, Poll},
+        time::Duration,
     };
 
     use crate::{
         Provider, ServerBuilder, ServerHandle,
+        dbr::{Dbr, DbrType},
         messages::{ClientMessage, ClientName, CreateChannel, HostName, Message, Version},
+        providers::{ErrorCondition, IntercomProvider, MonitorMask, SubscriberId},
     };
     use futures::{sink::SinkExt, stream};
     use futures_sink::Sink;
     use tokio::{
         io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
         net::TcpStream,
+        sync::{broadcast, mpsc},
     };
     use tokio_stream::{Stream, StreamExt};
     use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite};
@@ -270,6 +276,62 @@ pub mod test {
             .start()
             .await
             .unwrap()
+    }
+
+    /// Keeps track of which subscriptions have not been cancelled
+    #[derive(Clone, Default)]
+    pub struct SubscriptionTracker {
+        pub inner: IntercomProvider,
+        open: Arc<Mutex<HashSet<SubscriberId>>>,
+    }
+    impl SubscriptionTracker {
+        pub fn open(&self) -> HashSet<SubscriberId> {
+            self.open.lock().unwrap().clone()
+        }
+        pub async fn wait_until_none_open(&self) {
+            let none_open = async {
+                while !self.open().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), none_open)
+                .await
+                .expect("a subscription was not cancelled");
+        }
+    }
+    impl Provider for SubscriptionTracker {
+        fn provides(&self, pv_name: &str) -> bool {
+            self.inner.provides(pv_name)
+        }
+        fn read_value(&self, pv_name: &str, kind: Option<DbrType>) -> Result<Dbr, ErrorCondition> {
+            self.inner.read_value(pv_name, kind)
+        }
+        fn monitor_value(
+            &mut self,
+            pv_name: &str,
+            data_type: DbrType,
+            data_count: usize,
+            mask: MonitorMask,
+            trigger: mpsc::Sender<String>,
+        ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+            let result = self
+                .inner
+                .monitor_value(pv_name, data_type, data_count, mask, trigger)?;
+            self.open.lock().unwrap().insert(result.0);
+            Ok(result)
+        }
+        fn cancel_monitor_value(
+            &mut self,
+            pv_name: &str,
+            subscriber: SubscriberId,
+            data_type: DbrType,
+            data_count: usize,
+        ) {
+            let known = self.open.lock().unwrap().remove(&subscriber);
+            assert!(known, "cancelled a subscription that was not open");
+            self.inner
+                .cancel_monitor_value(pv_name, subscriber, data_type, data_count);
+        }
     }
 
     impl<T, D> SplitFramed<T, ClientMessage, D>

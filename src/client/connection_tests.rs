@@ -17,12 +17,12 @@ use crate::{
     dbr::{Dbr, DbrCategory, DbrType, DbrValue},
     messages::{self, AsBytes, ErrorCondition, Message, parse_search_packet},
     providers::IntercomProvider,
-    utils::connected_client_server,
+    utils::{connected_client_server, test::SubscriptionTracker},
 };
 use tokio::{
     io::AsyncWriteExt,
-    net::{TcpListener, UdpSocket},
-    sync::broadcast,
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{Notify, broadcast},
     time::{sleep, timeout},
 };
 
@@ -612,4 +612,57 @@ async fn closing_a_channel_fails_its_requests() {
     get.expect("get never finished").unwrap_err();
     let put = timeout(LIMIT, client.put("TEST", 1i32)).await;
     put.expect("put never finished").unwrap_err();
+}
+
+/// Losing only the connection, with the client and server both still running
+#[tokio::test]
+async fn resubscribes_after_losing_the_connection() {
+    let mut provider = SubscriptionTracker::default();
+    let pv = provider.inner.add_pv("TEST", 1i32).unwrap();
+    let server = start_server(provider.clone(), 0).await;
+
+    // Pass everything on to the server, until told to break the connection
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let server_port = server.connection_port();
+    let disconnect = Arc::new(Notify::new());
+    let disconnected = disconnect.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = proxy.accept().await.unwrap();
+            let mut server = TcpStream::connect(("127.0.0.1", server_port))
+                .await
+                .unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => (),
+                _ = disconnected.notified() => (),
+            }
+        }
+    });
+
+    let client = directed_client(Arc::new(AtomicU16::new(port))).await;
+    let watcher = client.watch::<i32>("TEST");
+    let mut connection = watcher.connection();
+    wait_for(&mut connection, Connected).await;
+    let before = provider.open();
+    assert_eq!(before.len(), 1);
+
+    disconnect.notify_one();
+    wait_for(&mut connection, Disconnected).await;
+    assert_eq!(watcher.borrow().unwrap(), 1, "last value should remain");
+    pv.store(2);
+    wait_for(&mut connection, Connected).await;
+    assert_eq!(watcher.borrow().unwrap(), 2, "connected with an old value");
+
+    // Only the new subscription is left, and it still gets updates
+    let after = provider.open();
+    assert_eq!(after.len(), 1, "the old subscription was not cancelled");
+    assert!(after.is_disjoint(&before));
+    pv.store(3);
+    let mut updated = watcher.clone();
+    timeout(LIMIT, updated.wait_for(|v| *v == 3))
+        .await
+        .expect("no updates after reconnecting")
+        .unwrap();
+    server.stop().await.unwrap();
 }

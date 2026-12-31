@@ -36,11 +36,6 @@ Known gaps in the client:
 - A dropped `Watcher` or `Subscription` for a PV that is never found carries on being searched for.
 - Waiting for a write to complete has no time limit. This is deliberate, see 1.12.
 
-Known gaps in the server:
-
-- `Provider::cancel_monitor_value` is not called when a client disconnects or closes a channel, only
-  when it unsubscribes.
-
 Known gaps in metadata, addressed by 1A.5 to 1A.7, 2A, 3.7c and 6.3:
 
 - Every PV reports "no alarm", and an application has no way to set one.
@@ -59,6 +54,9 @@ For the release notes, as there is no changelog until 1C.3:
   `providers`. The first two no longer convert from `u32`.
 - `BroadcastWatcher` shows the searches and beacons on the network.
 - `ClientBuilder::search_port`, and the port given to `Client::new_with`, used to be ignored.
+- `Provider::cancel_monitor_value` is now also called when a client closes a channel or disconnects,
+  and when the server stops.
+- Losing a client at the wrong moment no longer makes `ServerHandle::stop` and `join` panic.
 - An error from `Provider::read_value` is now sent to the client, instead of disconnecting it.
 - Messages over 64 KB now work, in both the client and the server.
 - The client can read every `GR` and `CTRL` type, which used to panic. `DbrGraphics::Enum` now has
@@ -588,8 +586,7 @@ against the tests and memory measurements.
   stay callable from code that is not async, and the metadata and alarm methods from 2A must not
   change.
   *Done when* one `store()` reaches monitors from two servers sharing a provider, and
-  clearing a channel or losing a client leaves no subscription behind. (`ClearChannel` never
-  cancels them today.)
+  clearing a channel or losing a client leaves no subscription behind, as now.
 
 Settle 3.7c along with 3.7, as it affects the same interface. (3.7a and 3.7b are now 2A.1 and 2A.2.)
 
