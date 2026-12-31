@@ -142,7 +142,15 @@ Still to do:
   - Convert writes to the type of the PV, with the same rules for each protocol. Bytes written to
     text have to be UTF-8, or the write is refused. This replaces `DefaultEpicsClass::is_text`.
   - Allow types that CA lacks, such as `u32`. Decide what a CA client gets for a value that does not
-    fit, or a type like `i64` that never does.
+    fit, or a type like `i64` that never does. An IOC sends `u16` as `Long`, and `u32`, `i64` and
+    `u64` as `Double`.
+  - Treat bytes as an IOC does. CA's `Char` is unsigned, and is used for `i8`, `u8` and text, so -1 is
+    sent as 255. Only the type of the PV says which it is:
+    - Reading `i8` or `u8` as a string gives the number, so 65 is `"65"`, and an array gives a string
+      for each number. Now they are read as text, so 65 is `"A"`. A `String` still gives its text.
+    - Send `u8` as `Char`. Now `Value` widens it to `Int`.
+    - Our client must read a `Char` as unsigned when converting it to a larger type. Now 200 becomes
+      -56. Reading it as an `i8` or as text gives the same bytes as before.
   - Pad to the minimum length without converting to a CA type and back.
   - `Watcher` and `Intercom::watch` still use `Dbr`, so change those as well.
 
