@@ -957,6 +957,3 @@ string chunk with no NUL panics at `dbr.rs:362`.
 - [EPICS V4 Normative Types](https://docs.epics-controls.org/en/latest/pv-access/Normative-Types-Specification.html)
 - [`pvaccess-feasibility.md`](pvaccess-feasibility.md) — the investigation this plan
   derives from, and the rationale for every decision cited above as "§n"
-- `server_protocol_compliance.md` / `client_protocol_compliance.md` — the
-  compliance-table format that Phase 2's acceptance criteria should eventually be
-  restated in, once there is an implementation to audit
