@@ -18,13 +18,12 @@ Line numbers are for `main` at `0a1df1d`, before step 1, so search for the names
 
 ## Where things stand
 
-Steps 0 and 1 landed. The [repository review](roadmap-review.md) reproduced four more
-CA failures, and testing with the EPICS client library then found that metadata requests are
-broken (1A.5 to 1A.7). **Step 1A is next.** Then release 0.2.0 in Step 1C, before anything is
-reorganised. Merge `claude_pva` in Step 2 once the regressions from 1A pass on both main and the
-proposed integration. Then add metadata and alarms over CA in
-Step 2A, and a derive macro for whole devices in Step 2B, before extracting the shared core in
-Step 3. Step 1B can run in parallel and must pass before release.
+Steps 0, 1, 1A and 1B are done. The [repository review](roadmap-review.md) reproduced four more CA
+failures, and testing with the EPICS client library then found that metadata requests are broken
+(1A.5 to 1A.7). **Step 1C is next:** release 0.2.0, before anything is reorganised. Merge
+`claude_pva` in Step 2 once the regressions from 1A pass on both main and the proposed
+integration. Then add metadata and alarms over CA in Step 2A, and a derive macro for whole devices
+in Step 2B, before extracting the shared core in Step 3.
 
 The review records the original evidence. Track implementation status here and use
 the PVA plan for wire details. Its original server-only estimate does not cover this
@@ -285,12 +284,29 @@ A failing test establishes the bug. Tick each item only after the fix passes.
 These checks need epics-base and a real network. Record tool versions and results before
 release. The scripted peers and repeater stand-in remain useful automated tests.
 
-- [ ] **1B.1 IOC recovery.** Watch a real IOC, restart it with a different value and
+- [x] **1B.1 IOC recovery.** Watch a real IOC, restart it with a different value and
   confirm disconnect, rediscovery and a fresh value at the next `Connected`.
-- [ ] **1B.2 Repeater lifetime and beacons.** On an isolated host with no repeater,
+- [x] **1B.2 Repeater lifetime and beacons.** On an isolated host with no repeater,
   run the `camonitor` example with `-v`. Expect `Launched caRepeater` and, on IOC restart,
   `may have just appeared`. Verify beacons reach both Rust and C clients and the external
   repeater keeps working after the launching client exits.
+
+Results, 31 December 2026, at `3c736ef`: epics-base R7.0.11 (`softIoc`, `caRepeater`,
+`camonitor`, `casw`), rustc 1.100.1, Ubuntu 24.04 on aarch64. The IOC and the clients were in
+separate containers on a private Docker network, so search and beacons crossed a real network
+interface, but not physical hardware.
+
+- **1B.1:** the IOC was stopped with `SIGTERM` and `SIGKILL`, down for 60 to 90 seconds, and
+  restarted with a different value. An integer PV went to `Disconnected`, and was `Connected`
+  about 0.6 seconds after the restart, with the new value readable. After unplugging the IOC
+  from the network it went to `Unresponsive`, then `Disconnected` 10 seconds later, and recovered
+  in the same way.
+- **1B.2:** the first client logged `Launched caRepeater`, and each restart gave
+  `may have just appeared`. Beacons reached Rust clients and `casw`. The same `caRepeater`
+  carried on after the launching client was stopped with `SIGINT` to its process group.
+- **Found, and since fixed:** reading an ordinary string record as `String` failed with
+  `NoConvert`, as only `Char` arrays converted to `String` (#24). Writing text to one reported
+  success but stored the number of its first byte, as text was always sent as `Char` (#25).
 
 ## Step 1C: release 0.2.0
 
