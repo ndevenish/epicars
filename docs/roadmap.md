@@ -57,6 +57,8 @@ For the release notes, as there is no changelog until 1C.3:
 - `Provider::cancel_monitor_value` is now also called when a client closes a channel or disconnects,
   and when the server stops.
 - Losing a client at the wrong moment no longer makes `ServerHandle::stop` and `join` panic.
+- Stopping a server, or dropping its `ServerHandle`, no longer cancels the token that was given to
+  `ServerBuilder::cancellation_token`. Cancelling the token still stops the server.
 - A request for a channel that does not exist now gets an error, instead of a panic.
 - An error from `Provider::read_value` is now sent to the client, instead of disconnecting it.
 - Messages over 64 KB now work, in both the client and the server.
