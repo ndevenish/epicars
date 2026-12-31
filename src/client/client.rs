@@ -5,7 +5,7 @@ use std::{
     cmp::max,
     collections::HashMap,
     io::ErrorKind,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -33,10 +33,7 @@ use crate::{
         subscription::{PvSenders, SubscriptionKeeper},
     },
     dbr::{Dbr, DbrBasicType, DbrCategory, DbrType, DbrValue},
-    messages::{
-        self, Access, CAMessage, ClientMessage, ErrorCondition, Message, MonitorMask,
-        RepeaterConfirm, RsrvIsUp,
-    },
+    messages::{self, Access, CAMessage, ClientMessage, ErrorCondition, Message, MonitorMask},
     utils::{
         get_default_beacon_port, get_default_connection_timeout, get_default_server_port,
         wrapping_inplace_add,
@@ -1332,32 +1329,16 @@ async fn receive_beacons(
                 }
             }
         };
-        // There can be several messages in one packet
-        let mut input = &buf[..size];
-        while !input.is_empty() {
-            if let Ok((rest, beacon)) = RsrvIsUp::parse(input) {
-                trace!("Observed beacon: {beacon:?}");
-                let send_ip = beacon.server_ip.map(IpAddr::V4).unwrap_or(addr.ip());
-                let server = SocketAddr::from((send_ip, beacon.server_port));
-                let now = Instant::now();
-                let previous = beacons
-                    .lock()
-                    .unwrap()
-                    .insert(server, (beacon.beacon_id, now));
-                if react_at.is_none() && is_beacon_anomaly(previous, beacon.beacon_id, now) {
-                    debug!("Server {server} may have just appeared");
-                    let soon = tokio::time::Instant::now() + spread;
-                    react_at = Some(match last_reaction {
-                        Some(last) => soon.max(last + BEACON_REACTION_PERIOD),
-                        None => soon,
-                    });
-                }
-                input = rest;
-            } else if let Ok((rest, _)) = RepeaterConfirm::parse(input) {
-                repeater.confirm();
-                input = rest;
-            } else {
-                break; // e.g. the repeater checking whether we are still here
+        for (server, id) in repeater.receive(&buf[..size], addr) {
+            let now = Instant::now();
+            let previous = beacons.lock().unwrap().insert(server, (id, now));
+            if react_at.is_none() && is_beacon_anomaly(previous, id, now) {
+                debug!("Server {server} may have just appeared");
+                let soon = tokio::time::Instant::now() + spread;
+                react_at = Some(match last_reaction {
+                    Some(last) => soon.max(last + BEACON_REACTION_PERIOD),
+                    None => soon,
+                });
             }
         }
     }

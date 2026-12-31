@@ -1,3 +1,4 @@
+mod broadcasts;
 #[allow(clippy::module_inception)]
 mod client;
 mod connection;
@@ -12,6 +13,7 @@ mod connection_tests;
 #[cfg(test)]
 mod unresponsive_tests;
 
+pub use broadcasts::{BroadcastEvent, BroadcastWatcher, BroadcastWatcherBuilder};
 pub use client::{Client, ClientBuilder, GetError, PutError};
 pub use connection::{ConnectionClosed, ConnectionState, ConnectionWatcher};
 pub use put::PutValue;
