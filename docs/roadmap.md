@@ -377,9 +377,14 @@ proposals.
 - [ ] **3.7a Set metadata when building a PV**: description, units, precision, display limits,
   control limits, alarm and warning limits, and enum choices. Add the alarm limits to `Meta`,
   which does not have them. Decide what clients see for a limit that was not set; it should not
-  be the full range of the type. An automatic `_RBV` PV gets the same metadata. It is normally
-  fixed after this, but EPICS allows it to change, so do not make that impossible.
-  *Done when* `libca` reads back everything that CA can carry, for each numeric type and enums.
+  be the full range of the type. An automatic `_RBV` PV gets the same metadata.
+
+  Let the application change limits while running, such as `set_alarm_limits(5.0, 90.0)`. This is a
+  property change (3.7c), and works out any automatic alarm again (3.7d). Clients cannot change
+  metadata themselves. An IOC allows that through a PV for each field, such as `TEMP.HIHI`, which we
+  do not provide. An application can connect the method to a writable PV if it wants this.
+  *Done when* `libca` reads back everything that CA can carry, for each numeric type and enums, and
+  a property subscriber sees a limit change without the value being written.
 - [ ] **3.7b Let the application set alarms**: `store_with_alarm(value, alarm)` updates both at
   once, and `set_alarm(alarm)` changes only the alarm. An alarm stays until the application changes
   it: a plain `store()`, or a write from a client, keeps it. Document this, as EPICS records differ
