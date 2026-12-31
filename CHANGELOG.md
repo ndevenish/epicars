@@ -3,7 +3,7 @@
 This lists the changes that matter to users of the crate, by version. Until 1.0, any `0.x.0`
 version can have breaking changes.
 
-## 0.2.1 (unreleased)
+## 0.2.1 (2026-12-31)
 
 ### Fixed
 
