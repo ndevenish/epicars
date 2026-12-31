@@ -3,8 +3,8 @@ name: Rust
 on:
   push:
     branches: [ "main" ]
+  # Whatever they are into, as they can be stacked on each other
   pull_request:
-    branches: [ "main" ]
 
 env:
   CARGO_TERM_COLOR: always
