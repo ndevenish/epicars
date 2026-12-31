@@ -7,11 +7,10 @@ version can have breaking changes.
 
 ### Breaking changes
 
-- **If you implement `Provider`:** `monitor_value` now returns updates as `(Value, Meta)` instead of
-  `Dbr`, so that they do not depend on the protocol. For a number, send
-  `(number.into(), Meta::timestamped(TimeStamp::now()))` instead of `Dbr::Basic(number.into())`. If you
-  already have a `Dbr`, then use `dbr.to_value_and_meta()`. This loses alarm and warning limits, and
-  the choices of an enum. More of this trait will change before the release.
+- **If you implement `Provider`:** `monitor_value` now returns updates as `Snapshot` instead of `Dbr`,
+  so that they do not depend on the protocol. For a number, send `Snapshot::now(number)` instead of
+  `Dbr::Basic(number.into())`. If you already have a `Dbr`, then use `dbr.to_snapshot()`. This loses
+  alarm and warning limits, and the choices of an enum. More of this trait will change before the release.
 
 ### Added
 

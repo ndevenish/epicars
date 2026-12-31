@@ -138,7 +138,9 @@ pub struct Meta {
 }
 ```
 
-**`Dbr` keeps its variants.** It becomes a *projection* of `(Value, Meta)` at the
+A value with its `Meta` is a `Snapshot`.
+
+**`Dbr` keeps its variants.** It becomes a *projection* of `Snapshot` at the
 wire boundary, via constructors — so none of the ~9 provider call sites in
 `server.rs` churn. This is deliberately a smaller step than §3.3's "decompose the
 category enum into composable optional fields": full decomposition changes the CA
@@ -158,7 +160,7 @@ client displays without complaint, so it will not surface as an obvious failure.
 Note also that pvAccess's `secondsPastEpoch` is a signed **64-bit** value, against
 CA's 32-bit `stamp`, and carries a third field CA has no analogue for: `userTag`.
 
-**Done when:** `Dbr` can be built from and projected back to `(Value, Meta)`
+**Done when:** `Dbr` can be built from and projected back to `Snapshot`
 losslessly for the `Basic`, `Status` and `Time` categories; a round-trip through
 both epochs returns the original `SystemTime`; and the existing suite passes
 untouched.
@@ -174,7 +176,7 @@ sender: broadcast::Sender<Dbr>,   // intercom.rs:111 — CA-typed
 ```
 
 Change `PV.value` to `Arc<Mutex<Value>>` and `sender` to
-`broadcast::Sender<(Value, Meta)>`. `load_for_ca` and `store_from_ca` stay exactly
+`broadcast::Sender<Snapshot>`. `load_for_ca` and `store_from_ca` stay exactly
 where they are, as the named CA adapters; `load_for_pva` is their natural sibling in
 Phase 3.
 
@@ -217,7 +219,7 @@ to be live with a single CA server too. It is listed here because Phase 2 depend
 > **Correction, from implementing 0.4:** this item is *not* the only Phase 0 change to
 > the `Provider` signature, as this section originally claimed. Making the fan-out
 > payload neutral necessarily moves `monitor_value`'s return type to
-> `broadcast::Receiver<(Value, Meta)>`, since the trait is what hands that channel to
+> `broadcast::Receiver<Snapshot>`, since the trait is what hands that channel to
 > the server. The alternatives — a second `Dbr` channel alongside the neutral one, or a
 > forwarding task per PV — are both worse. Two Phase 0 items touch the trait, not one.
 

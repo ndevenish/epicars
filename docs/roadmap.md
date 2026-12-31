@@ -298,7 +298,8 @@ against the tests and memory measurements.
   and multiple subscribers. Include network buffers in the budget. Record assumptions
   for any simulated components and repeat with the real driver in 5.5.
 - [ ] **3.6 Add `Monitor`** ([appendix](#appendix-the-monitor-prototype)): one bounded queue
-  per subscriber, holding `Arc<Update>`. `send` is synchronous and never waits; when full it
+  per subscriber, holding `Update`s. Each has an `Arc<Snapshot>`, so that subscribers share one copy,
+  and says how many were missed. `send` is synchronous and never waits; when full it
   drops the oldest value and counts it. Dropping the `Monitor` unsubscribes.
   Define how each protocol reports overflow and how zero capacity is handled.
   Order registration and the initial reading atomically with concurrent stores.
@@ -312,7 +313,7 @@ against the tests and memory measurements.
   ```rust
   pub trait Provider: Clone + Send + Sync + 'static {
       fn provides(&self, name: &str) -> bool;
-      fn read(&self, name: &str) -> Result<Reading, ProviderError>;   // value + metadata
+      fn read(&self, name: &str) -> Result<Snapshot, ProviderError>;  // value + metadata
       fn write(&self, name: &str, value: Value) -> Result<(), ProviderError>;
       fn access(&self, name: &str, client: &ClientIdentity) -> Access;
       fn monitor(&self, name: &str) -> Result<Monitor, ProviderError>;
@@ -336,7 +337,8 @@ against the tests and memory measurements.
 
 Settle 3.7c along with 3.7, as it affects the same interface. (3.7a and 3.7b are now 2A.1 and 2A.2.)
 
-- [ ] **3.7c Say what changed in each update**: any of value, alarm and property (metadata). CA
+- [ ] **3.7c Say what changed in each update**: any of value, alarm and property (metadata). This
+  goes in `Update` and not in `Snapshot`, as it means nothing for a read. CA
   compares this with the subscriber's event mask, and PVA uses it to mark the changed fields
   (PVA plan 2.9 marks all of them). An IOC sends the following, which we should match:
 

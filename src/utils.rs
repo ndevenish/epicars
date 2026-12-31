@@ -186,7 +186,7 @@ pub mod test {
             parse_search_packet,
         },
         providers::{ErrorCondition, IntercomProvider, MonitorMask, SubscriberId},
-        value::{Value, meta::Meta},
+        value::Snapshot,
     };
     use futures::{sink::SinkExt, stream};
     use futures_sink::Sink;
@@ -348,7 +348,7 @@ pub mod test {
             data_count: usize,
             mask: MonitorMask,
             trigger: mpsc::Sender<String>,
-        ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
+        ) -> Result<(SubscriberId, broadcast::Receiver<Snapshot>), ErrorCondition> {
             let result = self
                 .inner
                 .monitor_value(pv_name, data_type, data_count, mask, trigger)?;

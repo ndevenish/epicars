@@ -14,7 +14,7 @@ use tokio::sync::{
 
 use crate::{
     dbr::{Dbr, DbrType},
-    value::{Value, meta::Meta},
+    value::Snapshot,
 };
 
 /// An opaque handle to one subscription, allocated by the [`Provider`] that owns it.
@@ -61,14 +61,14 @@ impl Default for SubscriberId {
 ///     Provider,
 ///     dbr::{Dbr, DbrBasicType, DbrType, DbrValue},
 ///     providers::{Access, ErrorCondition, MonitorMask, SubscriberId},
-///     value::{Value, meta::{Meta, TimeStamp}},
+///     value::Snapshot,
 /// };
 /// use tokio::sync::{broadcast, mpsc};
 ///
 /// #[derive(Clone)]
 /// struct Setpoint {
 ///     value: Arc<Mutex<f64>>,
-///     updates: broadcast::Sender<(Value, Meta)>,
+///     updates: broadcast::Sender<Snapshot>,
 ///     triggers: Arc<Mutex<HashMap<SubscriberId, mpsc::Sender<String>>>>,
 /// }
 ///
@@ -110,7 +110,7 @@ impl Default for SubscriberId {
 ///         *self.value.lock().unwrap() = value;
 ///
 ///         // Send the update first, and only then wake up the servers to read it
-///         let _ = self.updates.send((value.into(), Meta::timestamped(TimeStamp::now())));
+///         let _ = self.updates.send(Snapshot::now(value));
 ///         for trigger in self.triggers.lock().unwrap().values() {
 ///             // If this is full then the server has yet to wake up, so will see the update
 ///             let _ = trigger.try_send("SETPOINT".to_string());
@@ -125,7 +125,7 @@ impl Default for SubscriberId {
 ///         _data_count: usize,
 ///         _mask: MonitorMask,
 ///         trigger: mpsc::Sender<String>,
-///     ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
+///     ) -> Result<(SubscriberId, broadcast::Receiver<Snapshot>), ErrorCondition> {
 ///         let subscriber = SubscriberId::new();
 ///         self.triggers.lock().unwrap().insert(subscriber, trigger);
 ///         Ok((subscriber, self.updates.subscribe()))
@@ -227,7 +227,7 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
         data_count: usize,
         mask: MonitorMask,
         trigger: mpsc::Sender<String>,
-    ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
+    ) -> Result<(SubscriberId, broadcast::Receiver<Snapshot>), ErrorCondition> {
         Err(ErrorCondition::UnavailInServ)
     }
 
