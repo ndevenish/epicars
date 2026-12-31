@@ -27,9 +27,6 @@ use 0.1 need some changes, which are described first.
 
 - **A `String` PV is now sent as a `Char` array**, as `add_string_pv` did. Use a `Vec<String>` for CA
   strings, as in the last row above.
-- **Clients have to write text to a `String` PV as a `Char` array**, such as with `caput -S`. Without
-  `-S`, `caput` sends a CA string, which is now taken to be a number, and refused if it is not one.
-  PVs from `add_string_pv` accepted this in 0.1.
 - **The `messages` module is private.** Import `Access`, `ErrorCondition` and `MonitorMask` from
   `providers` instead. The first two no longer convert from `u32`.
 - **If you implement `Provider`:**

@@ -587,6 +587,13 @@ impl_dbrvalue_copy_conversions_between!(Double, f64);
 
 pub trait DefaultEpicsClass {
     fn get_default_record_type() -> Option<&'static str>;
+
+    /// Whether this is text that is kept as a `Char` array, and not an array of numbers
+    ///
+    /// A CA string written to text replaces it, but one written to numbers is parsed.
+    fn is_text() -> bool {
+        false
+    }
 }
 
 macro_rules! impl_default_record_type {
@@ -604,7 +611,14 @@ impl_default_record_type!(i16, "longout");
 impl_default_record_type!(i32, "longout");
 impl_default_record_type!(f32, "ao");
 impl_default_record_type!(f64, "ao");
-impl_default_record_type!(String, "waveform");
+impl DefaultEpicsClass for String {
+    fn get_default_record_type() -> Option<&'static str> {
+        Some("waveform")
+    }
+    fn is_text() -> bool {
+        true
+    }
+}
 
 impl_default_record_type!(Vec<i8>, "waveform");
 impl_default_record_type!(Vec<i16>, "waveform");

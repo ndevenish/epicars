@@ -17,7 +17,7 @@ use tracing::{debug, error};
 use crate::{
     Provider,
     client::Watcher,
-    dbr::{DBR_CLASS_NAME, Dbr, DbrBasicType, DbrType, DbrValue, DefaultEpicsClass, Status},
+    dbr::{DBR_CLASS_NAME, Dbr, DbrType, DbrValue, DefaultEpicsClass, Status},
     messages::{self, ErrorCondition, MonitorMask},
     providers::SubscriberId,
 };
@@ -90,6 +90,7 @@ where
             name: self.name,
             value: self.value.into(),
             minimum_length: self.minimum_length,
+            is_text: T::is_text(),
             epics_record_type: self
                 .class_name
                 .or(T::get_default_record_type().map(|v| v.to_string())),
@@ -111,6 +112,8 @@ struct PV {
     /// minimum length will be increased. If None, then only the current
     /// array length items will be sent.
     minimum_length: Option<usize>,
+    /// Whether the value is text kept as a Char array, instead of numbers
+    is_text: bool,
     /// The last time this value was written
     timestamp: SystemTime,
     /// Channel to send updates to any interested listeners
@@ -170,15 +173,18 @@ impl PV {
     /// Store a value from the CA protocol to the PV
     ///
     /// In this case, there are special behaviour like e.g. parsing
-    /// numbers out of string data type
+    /// numbers out of string data type, unless this PV is text
     fn store_from_ca(&mut self, value: &DbrValue) -> Result<(), ErrorCondition> {
         let native_type = self.value.get_type();
-        let value = if value.get_type() == DbrBasicType::String {
-            value
+        let value = match value {
+            DbrValue::String(items) if self.is_text => match items.as_slice() {
+                [text] => text.as_str().into(),
+                _ => return Err(ErrorCondition::NoConvert),
+            },
+            DbrValue::String(_) => value
                 .parse_into(native_type)
-                .map_err(|_| ErrorCondition::NoConvert)?
-        } else {
-            value.clone()
+                .map_err(|_| ErrorCondition::NoConvert)?,
+            _ => value.clone(),
         };
         self.store(&value)
     }
@@ -214,6 +220,7 @@ impl Default for PV {
             name: String::new(),
             value: DbrValue::Int(vec![0]),
             minimum_length: None,
+            is_text: false,
             timestamp: SystemTime::now(),
             sender: broadcast::Sender::new(256),
             watcher: watch::Sender::new(None),
