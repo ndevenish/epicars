@@ -21,8 +21,9 @@ Line numbers are for `main` at `0a1df1d`, before step 1, so search for the names
 Steps 0 and 1 landed. The [repository review](roadmap-review.md) reproduced four more
 CA failures, and testing with the EPICS client library then found that metadata requests are
 broken (1A.5 to 1A.7). **Step 1A is next.** Merge `claude_pva` in Step 2 once those regressions
-pass on both main and the proposed integration. Do this before extracting the shared
-core in Step 3. Step 1B can run in parallel and must pass before release.
+pass on both main and the proposed integration. Then add metadata and alarms over CA in
+Step 2A, before extracting the shared core in Step 3. Step 1B can run in parallel
+and must pass before release.
 
 The review records the original evidence. Track implementation status here and use
 the PVA plan for wire details. Its original server-only estimate does not cover this
@@ -35,7 +36,7 @@ Known gaps in the client:
 - A dropped `Watcher` or `Subscription` for a PV that is never found carries on being searched for.
 - Waiting for a write to complete has no time limit. This is deliberate, see 1.12.
 
-Known gaps in metadata, addressed by 1A.5 to 1A.7, 3.7a to 3.7d and 6.3:
+Known gaps in metadata, addressed by 1A.5 to 1A.7, 2A, 3.7c and 6.3:
 
 - Every PV reports "no alarm", and an application has no way to set one.
 - Units, precision and limits cannot be set, so clients get blanks and the full range of the type.
@@ -272,7 +273,7 @@ A failing test establishes the bug. Tick each item only after the fix passes.
 - [ ] **1A.7 Do not panic on `GR` and `CTRL` requests for strings and enums.** They reach a
   `todo!()`: requesting `CTRL_STRING` from a string array PV drops that client's connection. For
   strings, both have the same layout as `STS_STRING`. For enums, send the list of choices, which
-  is empty until 3.7a. The client has a `todo!()` for parsing every `GR` and `CTRL` type; parse them.
+  is empty until 2A.1. The client has a `todo!()` for parsing every `GR` and `CTRL` type; parse them.
   *Done when* every combination of type and category round-trips through `Dbr`, and the circuit
   still answers after each request.
 
@@ -305,7 +306,39 @@ release. The scripted peers and repeater stand-in remain useful automated tests.
   Clippy with `--features pva`, and check `cargo check --no-default-features`. PVA still
   implies CA. Add independent CA and PVA builds when 3.7 removes that dependency.
   *Done when* the combined tree passes these checks, including all the 1A tests in
-  both test configurations. Merge that tree before starting 3.1.
+  both test configurations. Merge that tree before starting 2A.
+
+## Step 2A: metadata and alarms over CA
+
+Working alarms, units and limits do not need the `no_std` core, so add them first. This also tries
+out `Meta` from `claude_pva`, which has the alarm, timestamp, display and control parts, before it
+moves in 3.4. Only `PVBuilder`, `Intercom` and the CA conversion should need to change. Leave the
+`Provider` trait for 3.7, which must keep the methods added here working. The method names are
+proposals.
+
+Until 3.7c, every subscriber still gets every update, whatever its event mask.
+
+- [ ] **2A.1 Set metadata when building a PV**: description, units, precision, display limits,
+  control limits, alarm and warning limits, and enum choices. Add the alarm limits to `Meta`,
+  which does not have them. Decide what clients see for a limit that was not set; it should not
+  be the full range of the type. An automatic `_RBV` PV gets the same metadata.
+  Fill in CA's `GR` and `CTRL` types from `Meta`, for both reads and monitors.
+
+  Let the application change limits while running, such as `set_alarm_limits(5.0, 90.0)`. This is a
+  property change (3.7c), and works out any automatic alarm again (3.7d). Clients cannot change
+  metadata themselves. An IOC allows that through a PV for each field, such as `TEMP.HIHI`, which we
+  do not provide. An application can connect the method to a writable PV if it wants this.
+  *Done when* `libca` reads back everything that CA can carry, for each numeric type and enums, and
+  a monitor for a `CTRL` type sees a limit change without the value being written.
+- [ ] **2A.2 Let the application set alarms**: `store_with_alarm(value, alarm)` updates both at
+  once, and `set_alarm(alarm)` changes only the alarm. An alarm stays until the application changes
+  it: a plain `store()`, or a write from a client, keeps it. Document this, as EPICS records differ
+  by working out their alarm again each time they process. The numeric `status` means different
+  things in CA and PVA, so store the cause in a neutral form and convert it for each. Only PVA can
+  carry the message. An automatic `_RBV` PV has the same alarm.
+  *Done when* a CA monitor sees an alarm raised, kept across a plain `store()` and a client's
+  write, and cleared, without needing the value to change, and
+  `store_with_alarm` never shows the new value with the old alarm.
 
 ## Step 3: the `no_std` core
 
@@ -365,35 +398,14 @@ against the tests and memory measurements.
   Type conversion moves into the CA server. `Default`, `MonitorMask`, `SubscriberId` and the
   trigger channel all go. This breaks existing `Provider` implementations, so note it in the
   release notes with a migration example. Move `IntercomProvider` to the core; `store()` must
-  stay callable from code that is not async.
+  stay callable from code that is not async, and the metadata and alarm methods from 2A must not
+  change.
   *Done when* one `store()` reaches monitors from two servers sharing a provider, and
   clearing a channel or losing a client leaves no subscription behind. (`ClearChannel` never
   cancels them today.)
 
-Settle 3.7a to 3.7c along with 3.7, as they affect the same interface. They build on `Meta` from
-`claude_pva`, which has the alarm, timestamp, display and control parts. The method names are
-proposals.
+Settle 3.7c along with 3.7, as it affects the same interface. (3.7a and 3.7b are now 2A.1 and 2A.2.)
 
-- [ ] **3.7a Set metadata when building a PV**: description, units, precision, display limits,
-  control limits, alarm and warning limits, and enum choices. Add the alarm limits to `Meta`,
-  which does not have them. Decide what clients see for a limit that was not set; it should not
-  be the full range of the type. An automatic `_RBV` PV gets the same metadata.
-
-  Let the application change limits while running, such as `set_alarm_limits(5.0, 90.0)`. This is a
-  property change (3.7c), and works out any automatic alarm again (3.7d). Clients cannot change
-  metadata themselves. An IOC allows that through a PV for each field, such as `TEMP.HIHI`, which we
-  do not provide. An application can connect the method to a writable PV if it wants this.
-  *Done when* `libca` reads back everything that CA can carry, for each numeric type and enums, and
-  a property subscriber sees a limit change without the value being written.
-- [ ] **3.7b Let the application set alarms**: `store_with_alarm(value, alarm)` updates both at
-  once, and `set_alarm(alarm)` changes only the alarm. An alarm stays until the application changes
-  it: a plain `store()`, or a write from a client, keeps it. Document this, as EPICS records differ
-  by working out their alarm again each time they process. The numeric `status` means different things in CA and PVA,
-  so store the cause in a neutral form and convert it for each. Only PVA can carry the message.
-  An automatic `_RBV` PV has the same alarm.
-  *Done when* a CA monitor sees an alarm raised, kept across a plain `store()` and a client's
-  write, and cleared, without needing the value to change, and
-  `store_with_alarm` never shows the new value with the old alarm.
 - [ ] **3.7c Say what changed in each update**: any of value, alarm and property (metadata). CA
   compares this with the subscriber's event mask, and PVA uses it to mark the changed fields
   (PVA plan 2.9 marks all of them). An IOC sends the following, which we should match:
@@ -408,22 +420,22 @@ proposals.
   If a full queue drops an update (3.6), carry its changes over to the next one, so that none are
   missed.
   *Done when* subscribers for value, alarm and property each get only their own events.
-- [ ] **3.7d Optional: alarms from limits.** Set the alarm from the limits in 3.7a, only for PVs
+- [ ] **3.7d Optional: alarms from limits.** Set the alarm from the limits in 2A.1, only for PVs
   that ask for it. Needs a severity for each limit, hysteresis, and a rule for combining this with
-  an alarm from 3.7b (normally, the most severe wins). Each `store()` works this alarm out again, so
-  it clears itself, but never clears one from 3.7b.
+  an alarm from 2A.2 (normally, the most severe wins). Each `store()` works this alarm out again, so
+  it clears itself, but never clears one from 2A.2.
 
   Add a setting for each PV, `latch_alarm(true)`, off by default, which keeps the worst severity
   since the alarm was last cleared. `clear_alarm()` drops the latched alarm and checks the current
   value again, so the alarm stays if the value is still out of range. It does not affect an alarm
-  from 3.7b. Nothing else depends on this item, so it can wait until after step 5.
+  from 2A.2. Nothing else depends on this item, so it can wait until after step 5.
   *Done when* a value that goes out of range and back clears its alarm without latching, and keeps
   it with latching until `clear_alarm()`. While still out of range, `clear_alarm()` leaves the
   severity that the current value calls for, e.g. a latched major alarm can drop to minor.
 - [ ] **3.7e Optional: PVs to reset latched alarms.** Let a client call `clear_alarm()` from 3.7d by
   writing to a PV. It acts like a button: writing 1 clears the alarm, then it returns to 0. Off by
   default, because any client that can write to it can clear the alarm. It only applies to latched
-  alarms, as we cannot tell whether a fault reported through 3.7b has gone.
+  alarms, as we cannot tell whether a fault reported through 2A.2 has gone.
   Decide when there is a real use for it between one for each PV, such as `alarm_reset(true)`
   creating `TEMP_RESET` in the same way as `rbv(true)`, and one shared by several PVs, such as
   `add_alarm_reset("DEVICE:RESET", ..)`. Sharing one suits operators better and needs fewer PVs.
@@ -456,11 +468,11 @@ pipeline flow control. Keep only sanitized capture fixtures in Git.
 - [ ] **4.1 Messages, framing and values** (1.8, 1.9, 1.11). In the core, encode and
   decode structured values against their fields, including bitsets and partial updates.
 - [ ] **4.2 Normative types** (1.10), checked against the captures. Fill in `alarm`, `display`,
-  `control` and `valueAlarm` from 3.7a and 3.7b, and the enum choices in `NTEnum`.
+  `control` and `valueAlarm` from 2A.1 and 2A.2, and the enum choices in `NTEnum`.
 - [ ] **4.3 Server circuit** (2.5 to 2.11), implementing `Circuit` from 3.8.
   A PUT can only write `value`, or `value.index` for an enum. Ignore any other fields sent with it,
   as some clients send back the whole structure. If it does not include `value`, return an error
-  and change nothing. Alarms and metadata belong to the application (3.7a, 3.7b). An IOC has the
+  and change nothing. Alarms and metadata belong to the application (2A.1, 2A.2). An IOC has the
   same limits, but reports success for a write to a single PV that leaves out `value`.
   *Done when* tests cover a PUT of the value alone, the value with an alarm, an alarm alone, and an
   enum's index and choices, and none of them changes the alarm, metadata or choices.
@@ -530,7 +542,7 @@ The CA client moves first, so that the PVA client is written once, in the final 
 | 0.3, timestamps | Not stored as `SystemTime` | 3.3 |
 | 1.5, type registry | Incoming side gets a limit too | 3.4 |
 | 1.9, framing | In the core, not built on `tokio-util` | 4.1 |
-| 0.3, 1.10, metadata | Adds `valueAlarm`, and a way for applications to set metadata and alarms. The CA `GR` and `CTRL` fixes come first | 1A.5, 3.7a, 3.7b |
+| 0.3, 1.10, metadata | Adds `valueAlarm`, and a way for applications to set metadata and alarms. The CA `GR` and `CTRL` fixes come first | 1A.5, 2A.1, 2A.2 |
 | 1.10, normative types | Checked against captures; `pvget` needs the server | 4.2 |
 | 2.8, PUT | Only writes `value`, and is refused without it | 4.3 |
 | 2.9, all fields marked as changed | Only the ones that changed | 3.7c |
