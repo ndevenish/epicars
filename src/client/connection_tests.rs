@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use epicars::{
+use crate::{
     Client, ClientBuilder, Provider, ServerBuilder, ServerEvent, ServerHandle,
     client::{
         ConnectionState::{self, *},
@@ -299,9 +299,9 @@ impl Provider for Refuser {
         _: usize,
         _: messages::MonitorMask,
         _: tokio::sync::mpsc::Sender<String>,
-    ) -> Result<(epicars::providers::SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+    ) -> Result<(crate::providers::SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
         Ok((
-            epicars::providers::SubscriberId::new(),
+            crate::providers::SubscriberId::new(),
             broadcast::channel(1).1,
         ))
     }
@@ -358,7 +358,7 @@ async fn scripted_server(end: End) -> SocketAddr {
                     vec![
                         messages::CreateChannelResponse {
                             data_count: 1,
-                            data_type: epicars::dbr::DbrBasicType::Long,
+                            data_type: crate::dbr::DbrBasicType::Long,
                             client_id,
                             server_id: client_id + 100,
                         }
@@ -472,7 +472,7 @@ async fn error_messages_fail_the_request() {
                 Message::Version(v) => v.as_bytes(),
                 Message::CreateChannel(m) => messages::CreateChannelResponse {
                     data_count: 1,
-                    data_type: epicars::dbr::DbrBasicType::Long,
+                    data_type: crate::dbr::DbrBasicType::Long,
                     client_id: m.client_id,
                     server_id: 5,
                 }
@@ -501,7 +501,7 @@ async fn error_messages_fail_the_request() {
 /// Text from an IOC is often not UTF-8. This must not break everything else on the circuit.
 #[tokio::test]
 async fn undecodable_values_do_not_break_the_circuit() {
-    use epicars::dbr::DbrBasicType;
+    use crate::dbr::DbrBasicType;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let circuits = Arc::new(AtomicUsize::new(0));
@@ -593,7 +593,7 @@ async fn closing_a_channel_fails_its_requests() {
                     client_id = m.client_id;
                     messages::CreateChannelResponse {
                         data_count: 1,
-                        data_type: epicars::dbr::DbrBasicType::Long,
+                        data_type: crate::dbr::DbrBasicType::Long,
                         client_id,
                         server_id: 5,
                     }

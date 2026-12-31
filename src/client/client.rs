@@ -81,6 +81,7 @@ enum CircuitRequest {
 #[derive(Debug)]
 struct Circuit {
     address: SocketAddr,
+    connection_timeout: Duration,
     cancel: CancellationToken,
     requests_tx: mpsc::Sender<CircuitRequest>,
     task: AbortHandle,
@@ -116,6 +117,7 @@ impl Circuit {
         address: &SocketAddr,
         client_name: Option<&str>,
         host_name: Option<&str>,
+        connection_timeout: Duration,
         client_messages: UnboundedSender<ClientInternalRequest>,
     ) -> Result<Self, ClientError> {
         debug!("Connecting new Circuit to {address}");
@@ -154,6 +156,7 @@ impl Circuit {
         let task = tokio::spawn(async move {
             CircuitInternal {
                 address: inner_address,
+                connection_timeout,
                 requests_rx,
                 cancel: inner_cancel,
                 next_cid: 0,
@@ -177,6 +180,7 @@ impl Circuit {
 
         Ok(Circuit {
             address: *address,
+            connection_timeout,
             cancel,
             requests_tx,
             task,
@@ -242,8 +246,8 @@ impl Circuit {
         let requests_tx = self.requests_tx.clone();
         // Note: Because spawning, we cannot do this whilst holding &self. So do it by
         // communicating via completely cloneable channels.
+        let deadline = tokio::time::Instant::now() + self.connection_timeout;
         tokio::spawn(async move {
-            let deadline = request_deadline();
             let channel = timeout_at(deadline, Self::get_channel_from(&requests_tx, &name));
             let channel = match channel.await.unwrap_or(Err(ClientError::TimedOut)) {
                 Ok(c) => c,
@@ -323,8 +327,8 @@ impl Circuit {
         let requests_tx = self.requests_tx.clone();
         // Note: Because spawning, we cannot do this whilst holding &self. So do it by
         // communicating via completely cloneable channels.
+        let deadline = tokio::time::Instant::now() + self.connection_timeout;
         tokio::spawn(async move {
-            let deadline = request_deadline();
             let channel = timeout_at(deadline, Self::get_channel_from(&requests_tx, &name));
             // There is no limit after this, because the reply only comes once the write has
             // completed. That can take minutes, such as for moving a motor.
@@ -468,6 +472,7 @@ struct Monitor {
 struct CircuitInternal {
     /// A copy of the address we are connected to
     address: SocketAddr,
+    connection_timeout: Duration,
     /// When the last message was received. Used to calculate Echo timing.
     last_received_message_at: Instant,
     last_echo_sent_at: Instant,
@@ -503,7 +508,7 @@ impl CircuitInternal {
         };
         let (tcp_rx, mut tcp_tx) = split(tcp);
         let mut framed = FramedRead::with_capacity(tcp_rx, ClientMessage::default(), 16384usize);
-        let connection_timeout = Duration::from_secs_f32(get_default_connection_timeout());
+        let connection_timeout = self.connection_timeout;
         let activity_period = connection_timeout / 2;
         // Leave time to notice this before giving up, however short the timeout
         let echo_period = MAX_ECHO_REPLY_TIME.min(activity_period / 2);
@@ -1030,6 +1035,8 @@ enum CircuitState {
 /// Anything related to managing reconnections should go in here.
 struct ClientInternal {
     cancellation: CancellationToken,
+    /// How long a server can go without answering, before giving up on it
+    connection_timeout: Duration,
     /// Keep track of open subscriptions, independently of circuit, for reconnection
     subscriptions: Arc<Mutex<SubscriptionKeeper>>,
     /// The queue to handle notifications about discovered PV IOC
@@ -1146,11 +1153,6 @@ impl ActiveSubscription {
         self.failures = self.failures.saturating_add(1);
         delay.min(MAX_SUBSCRIPTION_DELAY)
     }
-}
-
-/// When to give up on a request that is made now, if the server has not answered it
-fn request_deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + Duration::from_secs_f32(get_default_connection_timeout())
 }
 
 /// How long to wait for the reply to an Echo before saying that something is wrong
@@ -1365,6 +1367,7 @@ impl ClientInternal {
     async fn start(
         cancel_token: CancellationToken,
         search_port: u16,
+        connection_timeout: Duration,
         repeater: RepeaterKeeper,
         broadcast_addresses: Option<Vec<SocketAddr>>,
         subscriptions: Arc<Mutex<SubscriptionKeeper>>,
@@ -1392,6 +1395,7 @@ impl ClientInternal {
 
         let mut internal = ClientInternal {
             cancellation: cancel_token,
+            connection_timeout,
             subscriptions,
             pv_search_results: search_rx,
             circuits: HashMap::new(),
@@ -1590,10 +1594,10 @@ impl ClientInternal {
                 // We need to open this circuit
                 self.circuits.insert(addr, CircuitState::Pending);
                 let req = self.internal_requests.clone();
+                let limit = self.connection_timeout;
                 self.subtasks.spawn(async move {
                     // Includes waiting for the server to say something
-                    let limit = Duration::from_secs_f32(get_default_connection_timeout());
-                    let connect = Circuit::connect(&addr, None, None, req.clone());
+                    let connect = Circuit::connect(&addr, None, None, limit, req.clone());
                     let result = timeout(limit, connect)
                         .await
                         .unwrap_or_else(|e| Err(ClientError::IO(e.into())));
@@ -1965,6 +1969,7 @@ pub struct ClientBuilder {
     broadcast_addresses: Option<Vec<SocketAddr>>,
     repeater_mode: RepeaterMode,
     repeater_port: u16,
+    connection_timeout: Duration,
 }
 
 impl Default for ClientBuilder {
@@ -1974,6 +1979,7 @@ impl Default for ClientBuilder {
             broadcast_addresses: None,
             repeater_mode: RepeaterMode::default(),
             repeater_port: get_default_beacon_port(),
+            connection_timeout: Duration::from_secs_f32(get_default_connection_timeout()),
         }
     }
 }
@@ -1999,6 +2005,12 @@ impl ClientBuilder {
     /// The port of the CA repeater, instead of `EPICS_CA_REPEATER_PORT` or 5065
     pub fn repeater_port(mut self, port: u16) -> Self {
         self.repeater_port = port;
+        self
+    }
+    /// Instead of `EPICS_CA_CONN_TMO`, which would affect every other test
+    #[cfg(test)]
+    pub(crate) fn connection_timeout(mut self, timeout: Duration) -> Self {
+        self.connection_timeout = timeout;
         self
     }
     pub async fn start(self) -> Result<Client, io::Error> {
@@ -2045,6 +2057,7 @@ impl Client {
             ClientInternal::start(
                 internal_cancel,
                 settings.search_port,
+                settings.connection_timeout,
                 repeater,
                 settings.broadcast_addresses,
                 inner_subscriptions,
@@ -2384,7 +2397,9 @@ mod tests {
         let (_client, server) = connected_client_server(provider).await;
         let address = (Ipv4Addr::LOCALHOST, server.connection_port()).into();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let circuit = Circuit::connect(&address, None, None, tx).await.unwrap();
+        let circuit = Circuit::connect(&address, None, None, Duration::from_secs(30), tx)
+            .await
+            .unwrap();
         circuit
             .read_pv("TEST", DbrCategory::Basic)
             .await

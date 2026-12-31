@@ -7,6 +7,11 @@ mod repeater;
 mod searcher;
 mod subscription;
 
+#[cfg(test)]
+mod connection_tests;
+#[cfg(test)]
+mod unresponsive_tests;
+
 pub use client::{Client, ClientBuilder, GetError, PutError};
 pub use connection::{ConnectionClosed, ConnectionState, ConnectionWatcher};
 pub use put::PutValue;
