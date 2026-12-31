@@ -3,7 +3,7 @@
 This lists the changes that matter to users of the crate, by version. Until 1.0, any `0.x.0`
 version can have breaking changes.
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-31)
 
 This adds a client and a CA repeater, and fixes many problems in the server. Most programs that
 use 0.1 need some changes, which are described first.
