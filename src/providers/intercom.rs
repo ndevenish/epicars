@@ -59,7 +59,10 @@ where
         self.class_name = Some(name.to_string());
         self
     }
-    /// If a read-only RBV-suffix value should automatically be created for this
+    /// If clients should also be able to read this PV using its name with an `_RBV` suffix.
+    ///
+    /// This is always the same as the PV, but read only. For a readback that can be
+    /// different to what was set, add another PV instead.
     pub fn rbv(mut self, auto_rb: bool) -> Self {
         self.automatic_rbv = auto_rb;
         self
@@ -70,41 +73,26 @@ where
     }
     /// Instantiate the PV, and return an Intercom to talk to it
     pub fn build(self) -> Result<Intercom<T>, PVAlreadyExists> {
-        let value = Arc::new(Mutex::new(self.value.into()));
-        let classname = self
-            .class_name
-            .or(T::get_default_record_type().map(|v| v.to_string()));
-
-        // If we requested an automatic RBV, make an entry for that
-        if self.automatic_rbv {
-            let pv_rbv = PV {
-                name: format!("{}_RBV", self.name),
-                value: value.clone(),
-                minimum_length: self.minimum_length,
-                epics_record_type: classname.clone(),
-                read_only: true,
-                ..Default::default()
-            };
-            self.provider.register_pv(Arc::new(Mutex::new(pv_rbv)))?;
-        }
         let pv = PV {
             name: self.name,
-            value,
+            value: self.value.into(),
             minimum_length: self.minimum_length,
-            epics_record_type: classname,
-            read_only: self.read_only,
+            epics_record_type: self
+                .class_name
+                .or(T::get_default_record_type().map(|v| v.to_string())),
             ..Default::default()
         };
         // Set the initial value on the watcher
         let _ = pv.watcher.send_replace(Some(pv.load_for_ca(None)));
-        self.provider.register_pv(Arc::new(Mutex::new(pv)))
+        self.provider
+            .register_pv(Arc::new(Mutex::new(pv)), self.read_only, self.automatic_rbv)
     }
 }
 
 #[derive(Clone, Debug)]
 struct PV {
     name: String,
-    value: Arc<Mutex<DbrValue>>,
+    value: DbrValue,
     /// Minimum array length. If set, at least this many array items will
     /// be sent to subscribers, and if a longer value is assigned then this
     /// minimum length will be increased. If None, then only the current
@@ -124,14 +112,21 @@ struct PV {
     triggers: HashMap<SubscriberId, mpsc::Sender<String>>,
     /// The EPICS record type, for CLASS_NAME responses
     epics_record_type: Option<String>,
-    /// Whether this PV can be written via EPICS
+}
+
+/// What clients can reach using a name.
+///
+/// An automatic `_RBV` has the same PV as the name without it, but is always read only.
+#[derive(Clone, Debug)]
+struct PVEntry {
+    pv: Arc<Mutex<PV>>,
+    /// Whether clients are stopped from writing to the PV. The application always can.
     read_only: bool,
 }
 
 impl PV {
     pub fn load(&self) -> DbrValue {
-        let value = self.value.lock().unwrap();
-        value.clone()
+        self.value.clone()
     }
 
     /// Load the value to a Dbr ready to send to an CA client
@@ -139,7 +134,7 @@ impl PV {
     /// This includes adjustments for minimum size, and encoding (e.g.
     /// sending a string as a Char array instead of restricting to 40-chars)
     pub fn load_for_ca(&self, requested_type: Option<DbrType>) -> Dbr {
-        let mut value = self.value.lock().unwrap().clone();
+        let mut value = self.value.clone();
         if requested_type == Some(DBR_CLASS_NAME) {
             return Dbr::ClassName(DbrValue::String(vec![
                 self.epics_record_type
@@ -164,7 +159,7 @@ impl PV {
     /// In this case, there are special behaviour like e.g. parsing
     /// numbers out of string data type
     fn store_from_ca(&mut self, value: &DbrValue) -> Result<(), ErrorCondition> {
-        let native_type = self.value.lock().unwrap().get_type();
+        let native_type = self.value.get_type();
         let value = if value.get_type() == DbrBasicType::String {
             value
                 .parse_into(native_type)
@@ -176,17 +171,10 @@ impl PV {
     }
 
     pub fn store(&mut self, value: &DbrValue) -> Result<(), ErrorCondition> {
-        // Now update the shared value
-        {
-            let stored_value = &mut *self.value.lock().unwrap();
-            *stored_value = value.convert_to(stored_value.get_type())?;
-            // Update the minimum length, if we are now longer
-            if let Some(size) = self.minimum_length
-                && stored_value.get_count() > size
-            {
-                self.minimum_length = Some(stored_value.get_count());
-            }
-            // Ensure lock is dropped
+        self.value = value.convert_to(self.value.get_type())?;
+        // Update the minimum length, if we are now longer
+        if let Some(size) = &mut self.minimum_length {
+            *size = (*size).max(self.value.get_count());
         }
         self.timestamp = SystemTime::now();
         let value = self.load_for_ca(None);
@@ -211,14 +199,13 @@ impl Default for PV {
     fn default() -> Self {
         PV {
             name: String::new(),
-            value: Arc::new(Mutex::new(DbrValue::Int(vec![0]))),
+            value: DbrValue::Int(vec![0]),
             minimum_length: None,
             timestamp: SystemTime::now(),
             sender: broadcast::Sender::new(256),
             watcher: watch::Sender::new(None),
             triggers: Default::default(),
             epics_record_type: None,
-            read_only: false,
         }
     }
 }
@@ -384,7 +371,7 @@ pub struct PVAlreadyExists;
 
 #[derive(Clone, Default)]
 pub struct IntercomProvider {
-    pvs: Arc<Mutex<HashMap<String, Arc<Mutex<PV>>>>>,
+    pvs: Arc<Mutex<HashMap<String, PVEntry>>>,
     /// A Prefix that is inserted in front of any PV name
     pub prefix: String,
 }
@@ -397,17 +384,36 @@ impl IntercomProvider {
         }
     }
 
-    fn register_pv<T>(&mut self, pv: Arc<Mutex<PV>>) -> Result<Intercom<T>, PVAlreadyExists>
+    /// Make a PV available to clients, and also as a read only `_RBV` if asked for
+    fn register_pv<T>(
+        &mut self,
+        pv: Arc<Mutex<PV>>,
+        read_only: bool,
+        automatic_rbv: bool,
+    ) -> Result<Intercom<T>, PVAlreadyExists>
     where
         T: TryFrom<DbrValue> + for<'a> TryFrom<&'a DbrValue> + Clone,
         DbrValue: From<T>,
     {
         let name = pv.lock().unwrap().name.clone();
+        let rbv_name = automatic_rbv.then(|| format!("{name}_RBV"));
         let mut pvmap = self.pvs.lock().unwrap();
-        if pvmap.contains_key(&name) {
+        // Check both before adding either
+        if pvmap.contains_key(&name) || rbv_name.as_ref().is_some_and(|n| pvmap.contains_key(n)) {
             return Err(PVAlreadyExists);
         }
-        let _ = pvmap.insert(name, pv.clone());
+        if let Some(rbv_name) = rbv_name {
+            let entry = PVEntry {
+                pv: pv.clone(),
+                read_only: true,
+            };
+            pvmap.insert(rbv_name, entry);
+        }
+        let entry = PVEntry {
+            pv: pv.clone(),
+            read_only,
+        };
+        pvmap.insert(name, entry);
         Ok(Intercom::<T>::new(pv))
     }
 
@@ -424,15 +430,14 @@ impl IntercomProvider {
         let pv = Arc::new(Mutex::new({
             let pv = PV {
                 name: name.to_owned(),
-                value: Arc::new(Mutex::new(DbrValue::from(initial_value))),
+                value: DbrValue::from(initial_value),
                 ..Default::default()
             };
             // Set the initial watcher value
             pv.watcher.send_replace(Some(pv.load_for_ca(None)));
             pv
         }));
-        self.register_pv(pv.clone())?;
-        Ok(Intercom::<T>::new(pv))
+        self.register_pv(pv, false, false)
     }
 
     /// Create a [PVBuilder] for customisation
@@ -482,6 +487,7 @@ impl Provider for IntercomProvider {
             pvmap
                 .get(self.normalize_pv_name(pv_name))
                 .ok_or(ErrorCondition::UnavailInServ)?
+                .pv
                 .clone()
         };
         let pv = pv.lock().unwrap();
@@ -498,7 +504,7 @@ impl Provider for IntercomProvider {
         let Some(pv) = pvs.get(self.normalize_pv_name(pv_name)) else {
             return messages::Access::None;
         };
-        if pv.lock().unwrap().read_only {
+        if pv.read_only {
             messages::Access::Read
         } else {
             messages::Access::ReadWrite
@@ -507,14 +513,13 @@ impl Provider for IntercomProvider {
 
     fn write_value(&mut self, pv_name: &str, value: Dbr) -> Result<(), ErrorCondition> {
         let mut pvmap = self.pvs.lock().unwrap();
-        let mut pv = pvmap
+        let entry = pvmap
             .get_mut(self.normalize_pv_name(pv_name))
-            .ok_or(ErrorCondition::UnavailInServ)?
-            .lock()
-            .unwrap();
-        if pv.read_only {
+            .ok_or(ErrorCondition::UnavailInServ)?;
+        if entry.read_only {
             return Err(ErrorCondition::NoWtAccess);
         }
+        let mut pv = entry.pv.lock().unwrap();
         debug!("Provider: Processing write: {value:?}");
         if let Err(e) = pv.store_from_ca(value.value()) {
             error!("    Error: {e:?}");
@@ -536,6 +541,7 @@ impl Provider for IntercomProvider {
         let mut pv = pvmap
             .get_mut(self.normalize_pv_name(pv_name))
             .ok_or(ErrorCondition::UnavailInServ)?
+            .pv
             .lock()
             .unwrap();
         let subscriber = SubscriberId::new();
@@ -553,7 +559,7 @@ impl Provider for IntercomProvider {
         let mut pvmap = self.pvs.lock().unwrap();
         let Some(mut pv) = pvmap
             .get_mut(self.normalize_pv_name(pv_name))
-            .and_then(|f| f.lock().ok())
+            .and_then(|f| f.pv.lock().ok())
         else {
             debug!("Got remove subscription for nonexistent subsription!");
             return;
@@ -579,7 +585,7 @@ mod tests {
     fn test_string_intercom() {
         let pv = Arc::new(Mutex::new(PV {
             name: "TEST".to_owned(),
-            value: Arc::new(Mutex::new("Test String".to_string().into())),
+            value: "Test String".to_string().into(),
             ..Default::default()
         }));
         let si = Intercom::<String>::new(pv.clone());
@@ -593,10 +599,25 @@ mod tests {
 
     #[test]
     fn test_automatic_rbv() {
+        use crate::messages::Access;
+
         let mut p = IntercomProvider::new();
-        let ic = p.build_pv("COUNT", 32i8).rbv(true).build().unwrap();
+        p.build_pv("COUNT", 32i8).rbv(true).build().unwrap();
         assert!(p.provides("COUNT_RBV"));
-        assert!(!ic.pv.lock().unwrap().read_only);
+        let access = |name| p.get_access_right(name, None, None);
+        assert!(matches!(access("COUNT"), Access::ReadWrite));
+        assert!(matches!(access("COUNT_RBV"), Access::Read));
+    }
+
+    /// If only one of the names is taken, then neither should be added
+    #[test]
+    fn automatic_rbv_name_conflicts() {
+        for (existing, other) in [("COUNT", "COUNT_RBV"), ("COUNT_RBV", "COUNT")] {
+            let mut p = IntercomProvider::new();
+            p.add_pv(existing, 1i32).unwrap();
+            assert!(p.build_pv("COUNT", 2i32).rbv(true).build().is_err());
+            assert!(!p.provides(other), "{other} was added");
+        }
     }
 
     #[test]
