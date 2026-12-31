@@ -14,20 +14,6 @@
 //! | `0x04` | Echo response | unused |
 //!
 //! The first message a real server sends is one of these:
-//!
-//! ```
-//! use epicars::pva::control::ControlMessage;
-//! use epicars::pva::header::PvaHeader;
-//! use epicars::pva::io::{ByteOrder, PvaDecode};
-//!
-//! // ca 02 41 02  00000000
-//! let header = PvaHeader::decode_all(&[0xCA, 0x02, 0x41, 0x02, 0, 0, 0, 0], ByteOrder::Big)
-//!     .unwrap();
-//! assert_eq!(
-//!     ControlMessage::from_header(&header),
-//!     ControlMessage::SetByteOrder(ByteOrder::Little)
-//! );
-//! ```
 
 use crate::pva::header::{Direction, PVA_VERSION, PvaHeader};
 use crate::pva::io::ByteOrder;
@@ -110,9 +96,9 @@ impl ControlMessage {
     /// A [`ControlMessage::SetByteOrder`] declares its own order rather than using
     /// `byte_order`, since announcing an order in a header flagged with a different one
     /// would be self-contradictory.
-    pub fn to_header(&self, byte_order: ByteOrder, direction: Direction) -> PvaHeader {
+    pub fn to_header(self, byte_order: ByteOrder, direction: Direction) -> PvaHeader {
         let byte_order = match self {
-            ControlMessage::SetByteOrder(order) => *order,
+            ControlMessage::SetByteOrder(order) => order,
             _ => byte_order,
         };
         PvaHeader {
@@ -140,6 +126,21 @@ mod tests {
     use super::*;
     use crate::pva::header::{MessageKind, Segmentation};
     use crate::pva::io::{PvaDecode, PvaEncode};
+
+    #[test]
+    fn decode_set_byte_order() {
+        use crate::pva::control::ControlMessage;
+        use crate::pva::header::PvaHeader;
+        use crate::pva::io::{ByteOrder, PvaDecode};
+
+        // ca 02 41 02  00000000
+        let header =
+            PvaHeader::decode_all(&[0xCA, 0x02, 0x41, 0x02, 0, 0, 0, 0], ByteOrder::Big).unwrap();
+        assert_eq!(
+            ControlMessage::from_header(&header),
+            ControlMessage::SetByteOrder(ByteOrder::Little)
+        );
+    }
 
     fn round_trip(message: ControlMessage, order: ByteOrder, direction: Direction) {
         let header = message.to_header(order, direction);
@@ -189,7 +190,7 @@ mod tests {
             ControlMessage::from_header(&header),
             ControlMessage::SetByteOrder(ByteOrder::Little)
         );
-        assert!(header.from_server());
+        assert!(header.is_from_server());
 
         // ... and we emit exactly those bytes
         let message = ControlMessage::SetByteOrder(ByteOrder::Little);

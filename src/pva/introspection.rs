@@ -28,14 +28,6 @@
 //!   `f64`; for complex types, `000` structure, `001` union, `010` variant union,
 //!   `011` bounded string
 //!
-//! ```
-//! use epicars::pva::introspection::type_code;
-//! use epicars::value::{Field, ScalarType};
-//!
-//! assert_eq!(type_code(&Field::Scalar(ScalarType::Int)), Some(0x22));
-//! assert_eq!(type_code(&Field::Scalar(ScalarType::ULong)), Some(0x27));
-//! ```
-//!
 //! # Caching is somebody else's problem
 //!
 //! Whether to emit `ONLY_ID` instead of a full description, and what a received id means,
@@ -481,6 +473,15 @@ fn decode_union_body(
 mod tests {
     use super::*;
     use crate::pva::io::ByteOrder;
+
+    #[test]
+    fn type_codes_of_scalars() {
+        use crate::pva::introspection::type_code;
+        use crate::value::{Field, ScalarType};
+
+        assert_eq!(type_code(&Field::Scalar(ScalarType::Int)), Some(0x22));
+        assert_eq!(type_code(&Field::Scalar(ScalarType::ULong)), Some(0x27));
+    }
 
     const ORDERS: [ByteOrder; 2] = [ByteOrder::Little, ByteOrder::Big];
 

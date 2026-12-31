@@ -148,21 +148,6 @@ impl PvaEncode for String {
 /// LSB to MSB within each byte. Trailing zero bytes are not sent, so the length depends on
 /// the highest set bit and an empty set is a single zero byte.
 ///
-/// ```
-/// use epicars::pva::encoding::BitSet;
-/// use epicars::pva::io::{ByteOrder, PvaEncode};
-///
-/// // The two fixtures from the specification
-/// assert_eq!(
-///     BitSet::from_bits([0]).encode_to_vec(ByteOrder::Little).unwrap(),
-///     [0x01, 0x01]
-/// );
-/// assert_eq!(
-///     BitSet::from_bits([63]).encode_to_vec(ByteOrder::Little).unwrap(),
-///     [0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]
-/// );
-/// ```
-///
 /// # A note on big-endian connections
 ///
 /// Complete 8-byte groups go through [`PvaWriter::write_u64`], so they follow the
@@ -329,13 +314,6 @@ impl TryFrom<u8> for StatusType {
 /// The common case - success with nothing to say - has a **one-byte shortcut**, `0xFF`,
 /// and that is what a real server sends: the captured `CONNECTION_VALIDATED` message's
 /// entire payload is the single byte `ff`.
-///
-/// ```
-/// use epicars::pva::encoding::Status;
-/// use epicars::pva::io::{ByteOrder, PvaEncode};
-///
-/// assert_eq!(Status::ok().encode_to_vec(ByteOrder::Little).unwrap(), [0xFF]);
-/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     pub status_type: StatusType,
@@ -418,6 +396,37 @@ impl PvaDecode for Status {
 mod tests {
     use super::*;
     use crate::pva::io::ByteOrder;
+
+    #[test]
+    fn bitset_fixtures_from_the_specification() {
+        use crate::pva::encoding::BitSet;
+        use crate::pva::io::{ByteOrder, PvaEncode};
+
+        // The two fixtures from the specification
+        assert_eq!(
+            BitSet::from_bits([0])
+                .encode_to_vec(ByteOrder::Little)
+                .unwrap(),
+            [0x01, 0x01]
+        );
+        assert_eq!(
+            BitSet::from_bits([63])
+                .encode_to_vec(ByteOrder::Little)
+                .unwrap(),
+            [0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]
+        );
+    }
+
+    #[test]
+    fn ok_status_is_one_byte() {
+        use crate::pva::encoding::Status;
+        use crate::pva::io::{ByteOrder, PvaEncode};
+
+        assert_eq!(
+            Status::ok().encode_to_vec(ByteOrder::Little).unwrap(),
+            [0xFF]
+        );
+    }
 
     const ORDERS: [ByteOrder; 2] = [ByteOrder::Little, ByteOrder::Big];
 

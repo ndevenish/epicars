@@ -21,18 +21,6 @@
 //! This is a deliberate, approved departure from the CA module's style, scoped to `pva`.
 //! **CA keeps nom; do not migrate it.**
 //!
-//! ```
-//! use epicars::pva::io::{ByteOrder, PvaReader, PvaWriter};
-//!
-//! // The same logical value, written in each byte order
-//! for order in [ByteOrder::Little, ByteOrder::Big] {
-//!     let mut writer = PvaWriter::new(order);
-//!     writer.write_i32(0x0A0B0C0D);
-//!     let mut reader = PvaReader::new(writer.as_bytes(), order);
-//!     assert_eq!(reader.read_i32().unwrap(), 0x0A0B0C0D);
-//! }
-//! ```
-//!
 //! # Incomplete is not an error
 //!
 //! [`PvaError`] distinguishes **incomplete** input from **malformed** input, which nom
@@ -420,6 +408,19 @@ pub trait PvaEncode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integers_in_each_byte_order() {
+        use crate::pva::io::{ByteOrder, PvaReader, PvaWriter};
+
+        // The same logical value, written in each byte order
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let mut writer = PvaWriter::new(order);
+            writer.write_i32(0x0A0B0C0D);
+            let mut reader = PvaReader::new(writer.as_bytes(), order);
+            assert_eq!(reader.read_i32().unwrap(), 0x0A0B0C0D);
+        }
+    }
 
     /// The point of the whole module: one implementation, both byte orders.
     ///

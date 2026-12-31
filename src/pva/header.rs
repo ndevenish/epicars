@@ -24,19 +24,6 @@
 //!   is handled in the right order without the caller having to arrange it.
 //!
 //! The bytes below are from a real handshake, captured from base 7.0.8.1's `softIocPVA`:
-//!
-//! ```
-//! use epicars::pva::header::{MessageKind, PvaHeader};
-//! use epicars::pva::io::{ByteOrder, PvaDecode};
-//!
-//! // ca 02 41 02  00000000  - SET_BYTE_ORDER, a control message from the server
-//! let header = PvaHeader::decode_all(&[0xCA, 0x02, 0x41, 0x02, 0, 0, 0, 0], ByteOrder::Little)
-//!     .unwrap();
-//! assert_eq!(header.kind, MessageKind::Control);
-//! assert!(header.from_server());
-//! assert_eq!(header.byte_order, ByteOrder::Little);
-//! assert_eq!(header.payload_len(), 0, "control messages carry no payload");
-//! ```
 
 use crate::pva::io::{ByteOrder, PvaDecode, PvaEncode, PvaError, PvaReader, PvaWriter};
 
@@ -149,7 +136,7 @@ impl PvaHeader {
     }
 
     /// Builder form: mark this as travelling client→server.
-    pub fn from_the_client(mut self) -> PvaHeader {
+    pub fn sent_by_client(mut self) -> PvaHeader {
         self.direction = Direction::FromClient;
         self
     }
@@ -160,7 +147,7 @@ impl PvaHeader {
         self
     }
 
-    pub fn from_server(&self) -> bool {
+    pub fn is_from_server(&self) -> bool {
         matches!(self.direction, Direction::FromServer)
     }
 
@@ -198,7 +185,7 @@ impl PvaHeader {
             flags |= FLAG_CONTROL;
         }
         flags |= (self.segmentation as u8) << FLAG_SEGMENT_SHIFT;
-        if self.from_server() {
+        if self.is_from_server() {
             flags |= FLAG_FROM_SERVER;
         }
         if self.byte_order.is_big() {
@@ -280,6 +267,21 @@ impl PvaEncode for PvaHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_control_header() {
+        use crate::pva::header::{MessageKind, PvaHeader};
+        use crate::pva::io::{ByteOrder, PvaDecode};
+
+        // ca 02 41 02  00000000  - SET_BYTE_ORDER, a control message from the server
+        let header =
+            PvaHeader::decode_all(&[0xCA, 0x02, 0x41, 0x02, 0, 0, 0, 0], ByteOrder::Little)
+                .unwrap();
+        assert_eq!(header.kind, MessageKind::Control);
+        assert!(header.is_from_server());
+        assert_eq!(header.byte_order, ByteOrder::Little);
+        assert_eq!(header.payload_len(), 0, "control messages carry no payload");
+    }
 
     /// Every combination of the four defined flags, in both byte orders.
     #[test]
@@ -369,7 +371,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(header.command, 0x09);
-        assert!(header.from_server(), "0x09 is server -> client");
+        assert!(header.is_from_server(), "0x09 is server -> client");
         assert_eq!(header.payload_len(), 1);
 
         // ... and all three re-encode to exactly the captured bytes
@@ -397,13 +399,13 @@ mod tests {
     /// Message/ClientMessage split here.
     #[test]
     fn direction_is_a_flag_not_a_command_id() {
-        let from_client = PvaHeader::application(0x0A, ByteOrder::Little, 0).from_the_client();
+        let from_client = PvaHeader::application(0x0A, ByteOrder::Little, 0).sent_by_client();
         let from_server = PvaHeader::application(0x0A, ByteOrder::Little, 0);
         assert_eq!(from_client.flags(), 0x00);
         assert_eq!(from_server.flags(), 0x40);
         // Same command ID, opposite directions, and nothing else distinguishes them
         assert_eq!(from_client.command, from_server.command);
-        assert!(!from_client.from_server() && from_server.from_server());
+        assert!(!from_client.is_from_server() && from_server.is_from_server());
     }
 
     /// A control message's size field is data, and must not be framed as a length.
@@ -488,7 +490,7 @@ mod tests {
             PvaHeader::decode_all(&[0xCA, 0x02, 0x4E, 0x0A, 0, 0, 0, 0], ByteOrder::Little)
                 .unwrap();
         assert_eq!(header.kind, MessageKind::Application);
-        assert!(header.from_server());
+        assert!(header.is_from_server());
         assert_eq!(header.flags(), 0x40, "we do not echo bits we do not define");
     }
 

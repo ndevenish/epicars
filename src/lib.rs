@@ -137,7 +137,9 @@ pub use crate::server::ServerHandle;
 #[cfg(feature = "ca")]
 pub mod providers;
 
+// The raw protocol, like `messages`. Nothing uses it until there is a server
 #[cfg(feature = "pva")]
-pub mod pva;
+#[allow(dead_code, unused_imports)]
+mod pva;
 
 pub mod utils;

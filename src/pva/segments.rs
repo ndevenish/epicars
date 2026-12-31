@@ -316,7 +316,7 @@ mod tests {
         let mut reassembler = Reassembler::new();
         let first = PvaHeader::application(0x0D, ByteOrder::Big, 4)
             .segmented(Segmentation::First)
-            .from_the_client();
+            .sent_by_client();
         reassembler.push(first, &[1, 2, 3, 4]).unwrap();
 
         // The last segment's byte order and direction are ignored in favour of the first's,
