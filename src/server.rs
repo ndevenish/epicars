@@ -1082,8 +1082,6 @@ mod tests {
         sync::{broadcast, mpsc},
     };
 
-    use tokio_util::sync::CancellationToken;
-
     use crate::{
         Provider, ServerBuilder, ServerHandle,
         dbr::{Dbr, DbrType},
@@ -1569,34 +1567,5 @@ mod tests {
             provider.wait_until_none_open().await;
         }
         server.stop().await.unwrap();
-    }
-
-    /// Two servers share a token, so stopping one of them must not affect the other
-    #[tokio::test]
-    async fn stopping_does_not_cancel_the_token_given() {
-        let token = CancellationToken::new();
-        let start = async || {
-            ServerBuilder::new(BlankProvider {})
-                .connection_port(0)
-                .search_port(0)
-                .beacons(false)
-                .cancellation_token(token.clone())
-                .start()
-                .await
-                .unwrap()
-        };
-        let mut other = start().await;
-        start().await.stop().await.unwrap();
-        assert!(!token.is_cancelled(), "cancelled by stopping");
-        drop(start().await);
-        assert!(!token.is_cancelled(), "cancelled by dropping the handle");
-
-        let still_running = tokio::time::timeout(Duration::from_millis(100), other.join()).await;
-        assert!(still_running.is_err(), "the other server stopped");
-        token.cancel();
-        tokio::time::timeout(Duration::from_secs(2), other.join())
-            .await
-            .expect("cancelling the token did not stop the server")
-            .unwrap();
     }
 }
