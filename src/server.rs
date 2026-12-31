@@ -24,7 +24,7 @@ use tokio_util::{codec::FramedRead, sync::CancellationToken};
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    dbr::{Dbr, DbrType},
+    dbr::{Dbr, DbrCategory, DbrType},
     messages::{
         self, AccessRights, AsBytes, CAMessage, CreateChannel, CreateChannelResponse, ECAError,
         ErrorCondition, EventAddResponse, Message, MessageError, MonitorMask, RawMessageDecoder,
@@ -35,6 +35,7 @@ use crate::{
         get_default_beacon_period, get_default_beacon_port, get_default_server_port,
         new_reusable_udp_socket,
     },
+    value::{Value, meta::Meta},
 };
 
 /// Serve data to CA clients by managing the Circuit/Channel lifecycles and interfacing with [`Provider`].
@@ -479,7 +480,7 @@ struct PVSubscription {
     mask: MonitorMask,
     /// The provider's handle on this subscription, to hand back when cancelling
     subscriber: SubscriberId,
-    receiver: broadcast::Receiver<Dbr>,
+    receiver: broadcast::Receiver<(Value, Meta)>,
 }
 
 impl<L: Provider> Circuit<L> {
@@ -670,7 +671,7 @@ impl<L: Provider> Circuit<L> {
                 // Most of these will be empty. Only take what is queued: waiting here would
                 // stop the circuit from servicing anything else.
                 for _ in 0..subscription.receiver.len() {
-                    let dbr = match subscription.receiver.try_recv() {
+                    let (value, meta) = match subscription.receiver.try_recv() {
                         Ok(v) => v,
                         Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                         Err(TryRecvError::Lagged(n)) => {
@@ -678,8 +679,19 @@ impl<L: Provider> Circuit<L> {
                             continue;
                         }
                     };
-                    debug!("Circuit got update notification: {dbr:?}");
-                    let dbr = match dbr.convert_to(subscription.data_type) {
+                    debug!("Circuit got update notification: {value:?} {meta:?}");
+                    // Only these can carry all of the metadata
+                    let category = match subscription.data_type.category {
+                        c @ (DbrCategory::Graphics | DbrCategory::Control) => c,
+                        _ => DbrCategory::Time,
+                    };
+                    let dbr = match Dbr::from_value_and_meta(category, &value, &meta)
+                        .map_err(|e| {
+                            error!("Cannot represent an update as a CA value: {e}");
+                            ErrorCondition::NoConvert
+                        })
+                        .and_then(|dbr| dbr.convert_to(subscription.data_type))
+                    {
                         Ok(dbr) => dbr,
                         Err(e) => {
                             response.push(Message::EventAddResponse(EventAddResponse::failure(
@@ -1091,6 +1103,10 @@ mod tests {
         },
         providers::{IntercomProvider, SubscriberId, intercom::Intercom},
         utils::test::{SubscriptionTracker, bare_test_client, test_server},
+        value::{
+            Value,
+            meta::{Display, Meta},
+        },
     };
 
     type ClientItem = Result<ClientMessage, MessageError>;
@@ -1335,7 +1351,7 @@ mod tests {
             data_count: usize,
             mask: MonitorMask,
             trigger: mpsc::Sender<String>,
-        ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+        ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
             self.inner
                 .monitor_value(pv_name, data_type, data_count, mask, trigger)
         }
@@ -1409,6 +1425,83 @@ mod tests {
             assert_eq!(update.status_code, expected);
             // Updates do not need to be read, so still work
             pv.store(1);
+        }
+    }
+
+    /// Has one PV, with updates that are sent by the test
+    #[derive(Clone)]
+    struct Updates(
+        broadcast::Sender<(Value, Meta)>,
+        mpsc::Sender<mpsc::Sender<String>>,
+    );
+    impl Default for Updates {
+        fn default() -> Self {
+            Updates(broadcast::Sender::new(16), mpsc::channel(1).0)
+        }
+    }
+    impl Provider for Updates {
+        fn provides(&self, _: &str) -> bool {
+            true
+        }
+        fn read_value(&self, _: &str, _: Option<DbrType>) -> Result<Dbr, ErrorCondition> {
+            Ok(Dbr::Basic(0.0.into()))
+        }
+        fn monitor_value(
+            &mut self,
+            _: &str,
+            _: DbrType,
+            _: usize,
+            _: MonitorMask,
+            trigger: mpsc::Sender<String>,
+        ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
+            self.1.try_send(trigger).unwrap();
+            Ok((SubscriberId::new(), self.0.subscribe()))
+        }
+    }
+
+    /// Providers can send metadata, and values, that CA has more than one way to represent, or none
+    #[tokio::test]
+    async fn updates_are_converted_from_neutral_types() {
+        let (triggers, mut trigger) = mpsc::channel(1);
+        let updates = broadcast::Sender::new(16);
+        let server = test_server(Updates(updates.clone(), triggers)).await;
+        let mut client = bare_test_client(server.connection_port()).await;
+        client.do_handshake().await.unwrap();
+        let server_id = client.create_channel("TEST", 0).await;
+        let add = EventAdd {
+            data_type: "DBR_CTRL_DOUBLE".parse().unwrap(),
+            data_count: 1,
+            server_id,
+            subscription_id: 3,
+            mask: MonitorMask::default(),
+        };
+        client.send(add.into()).await.unwrap();
+        // The initial value
+        next_message(&mut client).await;
+        let trigger = trigger.recv().await.unwrap();
+
+        let meta = Meta::new().with_display(Display {
+            units: "mm".to_string(),
+            precision: 2,
+            limit_low: -1.0,
+            limit_high: 5.0,
+            ..Default::default()
+        });
+        for value in [Value::from(1.5), Value::from(1i64), Value::from(2.5)] {
+            let _ = updates.send((value.clone(), meta.clone()));
+            trigger.send("TEST".to_string()).await.unwrap();
+            let ClientMessage::EventAddResponse(update) = next_message(&mut client).await else {
+                panic!("did not get a subscription response");
+            };
+            if value == Value::from(1i64) {
+                // This is the only type here that CA does not have
+                assert_eq!(update.status_code, ErrorCondition::NoConvert);
+                continue;
+            }
+            assert_eq!(update.status_code, ErrorCondition::Normal);
+            let dbr = Dbr::from_bytes(update.data_type, 1, &update.data).unwrap();
+            assert_eq!(Value::from(f64::try_from(dbr.value()).unwrap()), value);
+            assert_eq!(dbr.to_value_and_meta().1.display, meta.display);
         }
     }
 

@@ -12,7 +12,10 @@ use tokio::sync::{
     mpsc::{self},
 };
 
-use crate::dbr::{Dbr, DbrType};
+use crate::{
+    dbr::{Dbr, DbrType},
+    value::{Value, meta::Meta},
+};
 
 /// An opaque handle to one subscription, allocated by the [`Provider`] that owns it.
 ///
@@ -58,13 +61,14 @@ impl Default for SubscriberId {
 ///     Provider,
 ///     dbr::{Dbr, DbrBasicType, DbrType, DbrValue},
 ///     providers::{Access, ErrorCondition, MonitorMask, SubscriberId},
+///     value::{Value, meta::{Meta, TimeStamp}},
 /// };
 /// use tokio::sync::{broadcast, mpsc};
 ///
 /// #[derive(Clone)]
 /// struct Setpoint {
 ///     value: Arc<Mutex<f64>>,
-///     updates: broadcast::Sender<Dbr>,
+///     updates: broadcast::Sender<(Value, Meta)>,
 ///     triggers: Arc<Mutex<HashMap<SubscriberId, mpsc::Sender<String>>>>,
 /// }
 ///
@@ -106,7 +110,7 @@ impl Default for SubscriberId {
 ///         *self.value.lock().unwrap() = value;
 ///
 ///         // Send the update first, and only then wake up the servers to read it
-///         let _ = self.updates.send(Dbr::Basic(value.into()));
+///         let _ = self.updates.send((value.into(), Meta::timestamped(TimeStamp::now())));
 ///         for trigger in self.triggers.lock().unwrap().values() {
 ///             // If this is full then the server has yet to wake up, so will see the update
 ///             let _ = trigger.try_send("SETPOINT".to_string());
@@ -121,7 +125,7 @@ impl Default for SubscriberId {
 ///         _data_count: usize,
 ///         _mask: MonitorMask,
 ///         trigger: mpsc::Sender<String>,
-///     ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+///     ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
 ///         let subscriber = SubscriberId::new();
 ///         self.triggers.lock().unwrap().insert(subscriber, trigger);
 ///         Ok((subscriber, self.updates.subscribe()))
@@ -210,6 +214,9 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
     /// If `trigger` is full then there is no need to wait or try again, because the server
     /// has yet to wake up.
     ///
+    /// The updates do not depend on the protocol. Each server converts them to its own types.
+    /// The server decides when to read them, as PVA lets clients control how many they are sent.
+    ///
     /// Returns the [`SubscriberId`] the implementation allocated for this subscription;
     /// the caller must hand that back to [`Provider::cancel_monitor_value`].
     #[allow(unused_variables)]
@@ -220,7 +227,7 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
         data_count: usize,
         mask: MonitorMask,
         trigger: mpsc::Sender<String>,
-    ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+    ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
         Err(ErrorCondition::UnavailInServ)
     }
 

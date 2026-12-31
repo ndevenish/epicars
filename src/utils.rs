@@ -11,7 +11,9 @@ use std::{
 use tokio::net::UdpSocket;
 use tracing::{debug, warn};
 
+#[cfg(feature = "ca")]
 use crate::{Client, ClientBuilder, Provider, ServerBuilder, ServerHandle, client::RepeaterMode};
+#[cfg(feature = "ca")]
 use tracing::info;
 
 pub(crate) fn new_reusable_udp_socket<T: ToSocketAddrs>(address: T) -> io::Result<UdpSocket> {
@@ -134,6 +136,7 @@ pub fn get_default_max_search_interval() -> f32 {
 ///
 /// Useful for testing
 #[doc(hidden)]
+#[cfg(feature = "ca")]
 pub async fn connected_client_server<T>(provider: T) -> (Client, ServerHandle)
 where
     T: Provider,
@@ -162,7 +165,7 @@ where
 }
 
 /// Test utilities
-#[cfg(test)]
+#[cfg(all(test, feature = "ca"))]
 #[allow(missing_docs)]
 pub mod test {
     use core::panic;
@@ -183,6 +186,7 @@ pub mod test {
             parse_search_packet,
         },
         providers::{ErrorCondition, IntercomProvider, MonitorMask, SubscriberId},
+        value::{Value, meta::Meta},
     };
     use futures::{sink::SinkExt, stream};
     use futures_sink::Sink;
@@ -344,7 +348,7 @@ pub mod test {
             data_count: usize,
             mask: MonitorMask,
             trigger: mpsc::Sender<String>,
-        ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+        ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
             let result = self
                 .inner
                 .monitor_value(pv_name, data_type, data_count, mask, trigger)?;

@@ -21,6 +21,7 @@ use crate::{
         connected_client_server,
         test::{SubscriptionTracker, answer_search},
     },
+    value::{Value, meta::Meta},
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -296,7 +297,13 @@ impl Provider for Refuser {
         _: usize,
         _: messages::MonitorMask,
         _: tokio::sync::mpsc::Sender<String>,
-    ) -> Result<(crate::providers::SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+    ) -> Result<
+        (
+            crate::providers::SubscriberId,
+            broadcast::Receiver<(Value, Meta)>,
+        ),
+        ErrorCondition,
+    > {
         Ok((
             crate::providers::SubscriberId::new(),
             broadcast::channel(1).1,

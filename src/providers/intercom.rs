@@ -20,7 +20,18 @@ use crate::{
     dbr::{DBR_CLASS_NAME, Dbr, DbrType, DbrValue, DefaultEpicsClass, Status},
     messages::{self, ErrorCondition, MonitorMask},
     providers::SubscriberId,
+    value::{
+        Value,
+        meta::{Meta, TimeStamp},
+    },
 };
+
+/// The stored value as a CA type
+///
+/// This cannot fail for the value of a [`PV`], as they all come from a [`DbrValue`].
+fn value_as_dbr(value: &Value) -> DbrValue {
+    DbrValue::try_from(value).expect("Provider logic should ensure this conversion never fails")
+}
 
 /// Construct a PV by setting up multiple aspects before adding it
 ///
@@ -88,7 +99,8 @@ where
     pub fn build(self) -> Result<Intercom<T>, PVAlreadyExists> {
         let pv = PV {
             name: self.name,
-            value: self.value.into(),
+            // By way of the CA type, which decides that a String is a Char array
+            value: DbrValue::from(self.value).into(),
             minimum_length: self.minimum_length,
             is_text: T::is_text(),
             can_load: |value| T::try_from(value).is_ok(),
@@ -107,7 +119,8 @@ where
 #[derive(Clone, Debug)]
 struct PV {
     name: String,
-    value: DbrValue,
+    /// The value, which does not depend on the protocol
+    value: Value,
     /// Minimum array length. If set, at least this many array items will
     /// be sent to subscribers, and if a longer value is assigned then this
     /// minimum length will be increased. If None, then only the current
@@ -120,7 +133,7 @@ struct PV {
     /// The last time this value was written
     timestamp: SystemTime,
     /// Channel to send updates to any interested listeners
-    sender: broadcast::Sender<Dbr>,
+    sender: broadcast::Sender<(Value, Meta)>,
     /// Watch channel to send updates to listeners.
     ///
     /// This doesn't need to be Option<Dbr>, because we will always have
@@ -145,7 +158,26 @@ struct PVEntry {
 
 impl PV {
     pub fn load(&self) -> DbrValue {
-        self.value.clone()
+        value_as_dbr(&self.value)
+    }
+
+    /// The value, padded to the minimum length for any protocol
+    fn load_padded(&self) -> DbrValue {
+        let mut value = self.load();
+        if let Some(size) = self.minimum_length
+            && value.get_count() < size
+        {
+            let _ = value.resize(size);
+        }
+        value
+    }
+
+    /// Load the value and its metadata, to send to subscribers of any protocol
+    pub fn load_neutral(&self) -> (Value, Meta) {
+        (
+            self.load_padded().into(),
+            Meta::timestamped(TimeStamp::from(self.timestamp)),
+        )
     }
 
     /// Load the value to a Dbr ready to send to an CA client
@@ -153,24 +185,17 @@ impl PV {
     /// This includes adjustments for minimum size, and encoding (e.g.
     /// sending a string as a Char array instead of restricting to 40-chars)
     pub fn load_for_ca(&self, requested_type: Option<DbrType>) -> Dbr {
-        let mut value = self.value.clone();
         if requested_type == Some(DBR_CLASS_NAME) {
             return Dbr::ClassName(DbrValue::String(vec![
                 self.epics_record_type
                     .clone()
-                    .unwrap_or_else(|| value.get_default_record_type()),
+                    .unwrap_or_else(|| self.load().get_default_record_type()),
             ]));
-        }
-        // Handle minimum length
-        if let Some(size) = self.minimum_length
-            && value.get_count() < size
-        {
-            let _ = value.resize(size);
         }
         Dbr::Time {
             status: Status::default(),
             timestamp: self.timestamp,
-            value,
+            value: self.load_padded(),
         }
     }
     /// Store a value from the CA protocol to the PV
@@ -178,7 +203,10 @@ impl PV {
     /// In this case, there are special behaviour like e.g. parsing
     /// numbers out of string data type, unless this PV is text
     fn store_from_ca(&mut self, value: &DbrValue) -> Result<(), ErrorCondition> {
-        let native_type = self.value.get_type();
+        let native_type = self
+            .value
+            .ca_basic_type()
+            .map_err(|_| ErrorCondition::NoConvert)?;
         let value = match value {
             DbrValue::String(items) if self.is_text => match items.as_slice() {
                 [text] => text.as_str().into(),
@@ -197,16 +225,20 @@ impl PV {
     }
 
     pub fn store(&mut self, value: &DbrValue) -> Result<(), ErrorCondition> {
-        self.value = value.convert_to(self.value.get_type())?;
+        let native_type = self
+            .value
+            .ca_basic_type()
+            .map_err(|_| ErrorCondition::NoConvert)?;
+        let value = value.convert_to(native_type)?;
         // Update the minimum length, if we are now longer
         if let Some(size) = &mut self.minimum_length {
-            *size = (*size).max(self.value.get_count());
+            *size = (*size).max(value.get_count());
         }
+        self.value = value.into();
         self.timestamp = SystemTime::now();
-        let value = self.load_for_ca(None);
         // Now send off the new value to any listeners
-        let _ = self.sender.send(value.clone());
-        self.watcher.send_replace(Some(value));
+        let _ = self.sender.send(self.load_neutral());
+        self.watcher.send_replace(Some(self.load_for_ca(None)));
         // Send the "please look at" triggers, filtering out any that are dead
         self.triggers = self
             .triggers
@@ -225,7 +257,7 @@ impl Default for PV {
     fn default() -> Self {
         PV {
             name: String::new(),
-            value: DbrValue::Int(vec![0]),
+            value: DbrValue::Int(vec![0]).into(),
             minimum_length: None,
             is_text: false,
             can_load: |_| true,
@@ -305,14 +337,14 @@ where
     }
 }
 
-/// Wrap a Dbr broadcast receiver into a receiver that converts to a specific type
+/// Wrap a broadcast receiver of updates into a receiver that converts to a specific type
 #[derive(Debug)]
 pub struct ConverterReceiver<T>
 where
     T: TryFrom<DbrValue>,
     DbrValue: From<T>,
 {
-    receiver: broadcast::Receiver<Dbr>,
+    receiver: broadcast::Receiver<(Value, Meta)>,
     _phantom: PhantomData<T>,
 }
 
@@ -364,6 +396,11 @@ impl From<broadcast::error::TryRecvError> for ConverterTryRecvError {
         }
     }
 }
+/// Convert an update to the type of the receiver, using the same rules as for a CA value
+fn convert_update<T: TryFrom<DbrValue>>(value: &Value) -> Option<T> {
+    T::try_from(DbrValue::try_from(value).ok()?).ok()
+}
+
 impl<T> ConverterReceiver<T>
 where
     T: TryFrom<DbrValue>,
@@ -375,10 +412,8 @@ where
             .recv()
             .await
             .map_err(|e| e.into())
-            .and_then(|dbr| {
-                dbr.take_value()
-                    .try_into()
-                    .map_err(|_| ConverterRecvError::ConversionError)
+            .and_then(|(value, _)| {
+                convert_update(&value).ok_or(ConverterRecvError::ConversionError)
             })
     }
     /// Get the next value, if there is already one waiting
@@ -386,10 +421,8 @@ where
         self.receiver
             .try_recv()
             .map_err(|e| e.into())
-            .and_then(|dbr| {
-                dbr.take_value()
-                    .try_into()
-                    .map_err(|_| ConverterTryRecvError::ConversionError)
+            .and_then(|(value, _)| {
+                convert_update(&value).ok_or(ConverterTryRecvError::ConversionError)
             })
     }
     /// Create another receiver, for values arriving from now on
@@ -606,7 +639,7 @@ impl Provider for IntercomProvider {
         _data_count: usize,
         _mask: MonitorMask,
         trigger: mpsc::Sender<String>,
-    ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+    ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
         let mut pvmap = self.pvs.lock().unwrap();
         let mut pv = pvmap
             .get_mut(self.normalize_pv_name(pv_name))
@@ -643,23 +676,28 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use futures::{SinkExt, StreamExt};
+    use tokio::sync::mpsc;
 
     use crate::{
         Provider,
-        dbr::{Dbr, DbrBasicType, DbrType, DbrValue},
+        dbr::{DBR_BASIC_INT, Dbr, DbrBasicType, DbrType, DbrValue},
         messages::{ClientMessage, ErrorCondition, EventAdd, Message, MonitorMask, ReadNotify},
         providers::{
-            IntercomProvider,
-            intercom::{Intercom, PV},
+            IntercomProvider, SubscriberId,
+            intercom::{Intercom, PV, value_as_dbr},
         },
         utils::test::{bare_test_client, test_server},
+        value::{
+            Value,
+            meta::{Alarm, Meta},
+        },
     };
 
     #[test]
     fn test_string_intercom() {
         let pv = Arc::new(Mutex::new(PV {
             name: "TEST".to_owned(),
-            value: "Test String".to_string().into(),
+            value: DbrValue::from("Test String").into(),
             ..Default::default()
         }));
         let si = Intercom::<String>::new(pv.clone());
@@ -669,6 +707,213 @@ mod tests {
             pv.lock().unwrap().load_for_ca(None).data_type().basic_type,
             DbrBasicType::Char
         );
+    }
+
+    /// Register a monitor the way the server does, and hand back both ends.
+    fn monitor(
+        provider: &mut IntercomProvider,
+        pv_name: &str,
+        trigger_depth: usize,
+    ) -> (
+        SubscriberId,
+        mpsc::Receiver<String>,
+        tokio::sync::broadcast::Receiver<(Value, Meta)>,
+    ) {
+        let (trigger, triggers) = mpsc::channel(trigger_depth);
+        let (subscriber, updates) = provider
+            .monitor_value(pv_name, DBR_BASIC_INT, 1, MonitorMask::default(), trigger)
+            .unwrap();
+        (subscriber, triggers, updates)
+    }
+
+    /// How many triggers the provider still holds for a PV.
+    fn trigger_count(provider: &IntercomProvider, pv_name: &str) -> usize {
+        provider.pvs.lock().unwrap()[pv_name]
+            .pv
+            .lock()
+            .unwrap()
+            .triggers
+            .len()
+    }
+
+    /// Load-bearing property 1: `store()` works from ordinary synchronous code, which is
+    /// the entire point of `Intercom<T>`, and keeps working while the server runs on
+    /// tokio.
+    #[test]
+    fn store_is_callable_from_non_async_code() {
+        let mut provider = IntercomProvider::new();
+        let value = provider.add_pv("COUNT", 0i32).unwrap();
+
+        // With no tokio runtime anywhere in sight
+        value.store(7);
+        assert_eq!(value.load(), 7);
+
+        // ... and with an async subscriber on a runtime this thread never enters
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut updates = value.subscribe();
+        let received = runtime.spawn(async move { updates.recv().await.ok() });
+        value.store(8);
+        assert_eq!(runtime.block_on(received).unwrap(), Some(8));
+
+        // ... and from a plain OS thread, which has no runtime context at all
+        let elsewhere = value.clone();
+        std::thread::spawn(move || elsewhere.store(9))
+            .join()
+            .unwrap();
+        assert_eq!(value.load(), 9);
+    }
+
+    /// Load-bearing property 2: a full trigger queue is success, not an error.
+    ///
+    /// The trigger only says "look at the broadcast channel", so a trigger that could not
+    /// be enqueued has lost nothing - the value is still in the broadcast buffer and the
+    /// subscriber will pick it up when it drains. `store()` must not become an `await` to
+    /// "fix" this, because property 1 forbids it.
+    #[test]
+    fn store_tolerates_a_full_trigger_queue() {
+        let mut provider = IntercomProvider::new();
+        let value = provider.add_pv("COUNT", 0i32).unwrap();
+        // Depth 1, so only the first of these three stores can enqueue a trigger
+        let (_subscriber, mut triggers, mut updates) = monitor(&mut provider, "COUNT", 1);
+
+        value.store(1);
+        value.store(2);
+        value.store(3);
+
+        assert_eq!(triggers.try_recv().unwrap(), "COUNT");
+        assert!(
+            triggers.try_recv().is_err(),
+            "the queue was full, so no further triggers got in"
+        );
+        assert_eq!(
+            trigger_count(&provider, "COUNT"),
+            1,
+            "a full queue must not evict the trigger"
+        );
+        // Nothing was lost: all three values are queued for the subscriber
+        assert_eq!(updates.len(), 3);
+        for expected in [1i32, 2, 3] {
+            let (value, _) = updates.try_recv().unwrap();
+            assert_eq!(value, Value::from(vec![expected]));
+        }
+    }
+
+    /// Subscription IDs come from the provider, so two subscriptions to one PV never
+    /// collide - including two servers doing it through their own clone of the provider,
+    /// which is what used to break.
+    #[test]
+    fn subscriber_ids_are_unique_and_cancel_independently() {
+        assert_ne!(SubscriberId::new(), SubscriberId::new());
+
+        let mut provider = IntercomProvider::new();
+        let value = provider.add_pv("COUNT", 0i32).unwrap();
+        // A second handle on the same state, as each server's circuit holds
+        let mut shared = provider.clone();
+
+        let (first, mut first_triggers, _first_updates) = monitor(&mut provider, "COUNT", 4);
+        let (second, mut second_triggers, _second_updates) = monitor(&mut shared, "COUNT", 4);
+        assert_ne!(first, second);
+        assert_eq!(trigger_count(&provider, "COUNT"), 2);
+
+        value.store(1);
+        assert_eq!(first_triggers.try_recv().unwrap(), "COUNT");
+        assert_eq!(second_triggers.try_recv().unwrap(), "COUNT");
+
+        // Cancelling one leaves the other running
+        provider.cancel_monitor_value("COUNT", first, DBR_BASIC_INT, 1);
+        assert_eq!(trigger_count(&provider, "COUNT"), 1);
+        value.store(2);
+        assert!(first_triggers.try_recv().is_err());
+        assert_eq!(second_triggers.try_recv().unwrap(), "COUNT");
+
+        shared.cancel_monitor_value("COUNT", second, DBR_BASIC_INT, 1);
+        assert_eq!(trigger_count(&provider, "COUNT"), 0);
+    }
+
+    /// A *closed* trigger, unlike a full one, is dropped - that subscriber is gone.
+    #[test]
+    fn store_drops_closed_triggers() {
+        let mut provider = IntercomProvider::new();
+        let value = provider.add_pv("COUNT", 0i32).unwrap();
+        let (_subscriber, triggers, _updates) = monitor(&mut provider, "COUNT", 4);
+        assert_eq!(trigger_count(&provider, "COUNT"), 1);
+
+        drop(triggers);
+        value.store(1);
+        assert_eq!(trigger_count(&provider, "COUNT"), 0);
+    }
+
+    /// The storage move is meant to be invisible from CA: the same values, types and
+    /// padding as before.
+    #[test]
+    fn neutral_storage_keeps_the_ca_projection() {
+        let mut provider = IntercomProvider::new();
+        // A lone String is a Char array over CA rather than a DBR_STRING, and storage
+        // being neutral must not quietly turn it into a DBR_STRING
+        let text = provider
+            .build_pv("TEXT", "abc".to_string())
+            .minimum_length(8)
+            .build()
+            .unwrap();
+        let dbr = provider.read_value("TEXT", None).unwrap();
+        assert_eq!(dbr.data_type().basic_type, DbrBasicType::Char);
+        assert_eq!(dbr.value().get_count(), 8, "padded to minimum_length");
+
+        // A longer write ratchets the minimum up
+        text.store("a longer string".to_string());
+        assert_eq!(
+            provider
+                .read_value("TEXT", None)
+                .unwrap()
+                .value()
+                .get_count(),
+            15
+        );
+
+        // An enum-typed value still reads back as DBR_ENUM - the asymmetric u16 mapping
+        // in `value::ca` exists for exactly this case
+        let pv = PV {
+            name: "MODE".to_owned(),
+            value: DbrValue::Enum(2).into(),
+            ..Default::default()
+        };
+        assert_eq!(pv.load(), DbrValue::Enum(2));
+        assert_eq!(
+            pv.load_for_ca(None).data_type().basic_type,
+            DbrBasicType::Enum
+        );
+        assert_eq!(
+            value_as_dbr(&Value::from(DbrValue::Enum(2))),
+            DbrValue::Enum(2)
+        );
+    }
+
+    /// What subscribers now receive: a neutral value, already padded, with the metadata
+    /// the CA `Time` category used to carry.
+    #[test]
+    fn subscribers_receive_neutral_padded_values() {
+        let mut provider = IntercomProvider::new();
+        let array = provider
+            .build_pv("ARRAY", vec![1i32, 2])
+            .minimum_length(4)
+            .build()
+            .unwrap();
+        let (_subscriber, _triggers, mut updates) = monitor(&mut provider, "ARRAY", 4);
+
+        array.store(vec![7i32, 8]);
+        let (value, meta) = updates.try_recv().unwrap();
+        assert_eq!(
+            value,
+            Value::from(vec![7i32, 8, 0, 0]),
+            "minimum_length is a provider policy, so it applies to the neutral payload"
+        );
+        assert_eq!(meta.alarm, Some(Alarm::none()));
+        assert!(meta.timestamp.is_some());
+        assert!(meta.display.is_none() && meta.control.is_none());
+
+        // ... and it agrees with what the CA read path reports
+        let dbr = provider.read_value("ARRAY", None).unwrap();
+        assert_eq!(Value::from(dbr.value()), value);
     }
 
     #[test]
@@ -721,7 +966,7 @@ mod tests {
             let mut p = IntercomProvider::new();
             let pv = Arc::new(Mutex::new(PV {
                 name: "TEST".to_owned(),
-                value: value.clone(),
+                value: value.clone().into(),
                 ..Default::default()
             }));
             p.register_pv::<DbrValue>(pv.clone(), false, false).unwrap();

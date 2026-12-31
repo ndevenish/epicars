@@ -2,7 +2,7 @@
 //!
 //! Separate from the other tests because this has to change the `PATH` for the whole process,
 //! and for the same reason there must only be one test here.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "ca"))]
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
