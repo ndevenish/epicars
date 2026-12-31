@@ -153,3 +153,48 @@ async fn a_string_that_does_not_fit_is_an_error() {
     }
     assert_eq!(pv.load(), vec![fits]);
 }
+
+/// This is what `caput` sends without `-S`, whatever the type of the PV
+#[tokio::test]
+async fn a_string_can_be_written_to_a_text_pv() {
+    let mut recorder = Recorder::default();
+    let pv = recorder.inner.add_pv("TEXT", "start".to_string()).unwrap();
+    let padded = recorder
+        .inner
+        .build_pv("PADDED", "start".to_string())
+        .minimum_length(100)
+        .build()
+        .unwrap();
+    let written = recorder.written.clone();
+    let (client, _server) = connected_client_server(recorder).await;
+
+    // Text that looks like a number is still text
+    for value in ["hello", "65", "é", ""] {
+        for (name, pv) in [("TEXT", &pv), ("PADDED", &padded)] {
+            let result = put(&client, name, vec![value.to_string()]).await;
+            assert!(result.is_ok(), "{value:?} to {name}: {result:?}");
+            assert_eq!(written.lock().unwrap().take(), text(value));
+            assert_eq!(pv.load(), value);
+            assert_eq!(client.get::<String>(name).await.unwrap(), value);
+        }
+    }
+
+    // There is only room for one, so do not pick one or join them
+    let two = vec!["one".to_string(), "two".to_string()];
+    assert!(put(&client, "TEXT", two).await.is_err());
+    assert_eq!(pv.load(), "");
+}
+
+/// An array of `i8` is also `Char`, but is not text
+#[tokio::test]
+async fn a_string_written_to_an_i8_array_is_a_number() {
+    let mut recorder = Recorder::default();
+    let pv = recorder.inner.add_pv("BYTES", vec![1i8]).unwrap();
+    let (client, _server) = connected_client_server(recorder).await;
+
+    put(&client, "BYTES", vec!["65".to_string()]).await.unwrap();
+    assert_eq!(pv.load(), vec![65]);
+    let result = put(&client, "BYTES", vec!["hello".to_string()]).await;
+    assert!(result.is_err());
+    assert_eq!(pv.load(), vec![65]);
+}
