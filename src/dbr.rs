@@ -695,49 +695,40 @@ impl DbrGraphics {
         match self {
             DbrGraphics::Enum => todo!(),
             DbrGraphics::String => todo!(),
-            DbrGraphics::Char { units, limits } => {
-                let mut units = string_to_fixed_length_bytes(units, 7);
-                units.resize(MAX_UNITS_SIZE, 0u8);
-                units.append(&mut limits.to_be_bytes());
-                units
-            }
-            DbrGraphics::Int { units, limits } => {
-                let mut units = string_to_fixed_length_bytes(units, 7);
-                units.resize(MAX_UNITS_SIZE, 0u8);
-                units.append(&mut limits.to_be_bytes());
-                units
-            }
-            DbrGraphics::Long { units, limits } => {
-                let mut units = string_to_fixed_length_bytes(units, 7);
-                units.resize(MAX_UNITS_SIZE, 0u8);
-                units.append(&mut limits.to_be_bytes());
-                units
-            }
+            DbrGraphics::Char { units, limits } => Self::numeric_to_bytes(None, units, limits),
+            DbrGraphics::Int { units, limits } => Self::numeric_to_bytes(None, units, limits),
+            DbrGraphics::Long { units, limits } => Self::numeric_to_bytes(None, units, limits),
             DbrGraphics::Float {
                 units,
                 limits,
                 precision,
-            } => {
-                let mut units = string_to_fixed_length_bytes(units, 7);
-                units.resize(MAX_UNITS_SIZE, 0u8);
-                units.append(&mut limits.to_be_bytes());
-                let mut out = precision.to_be_bytes().to_vec();
-                out.append(&mut units);
-                out
-            }
+            } => Self::numeric_to_bytes(Some(*precision), units, limits),
             DbrGraphics::Double {
                 units,
                 limits,
                 precision,
-            } => {
-                let mut units = string_to_fixed_length_bytes(units, 7);
-                units.resize(MAX_UNITS_SIZE, 0u8);
-                units.append(&mut limits.to_be_bytes());
-                let mut out = precision.to_be_bytes().to_vec();
-                out.append(&mut units);
-                out
-            }
+            } => Self::numeric_to_bytes(Some(*precision), units, limits),
         }
+    }
+
+    /// The layout is the same for every numeric type, except that only the floating point
+    /// ones have a precision
+    fn numeric_to_bytes<T: Bounded + ToBytes>(
+        precision: Option<i16>,
+        units: &str,
+        limits: &Limits<T>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(precision) = precision {
+            out.extend(precision.to_be_bytes());
+            // Padding, to align everything that follows
+            out.extend([0u8; 2]);
+        }
+        let mut units = string_to_fixed_length_bytes(units, MAX_UNITS_SIZE);
+        units.resize(MAX_UNITS_SIZE, 0u8);
+        out.append(&mut units);
+        out.append(&mut limits.to_be_bytes());
+        out
     }
 }
 #[derive(Clone, Debug)]
@@ -890,7 +881,6 @@ impl DbrType {
             (DbrCategory::Time, DbrBasicType::Enum) => 2,
             (DbrCategory::Time, DbrBasicType::Char) => 3,
             (DbrCategory::Time, DbrBasicType::Double) => 4,
-            (DbrCategory::Graphics, DbrBasicType::Float) => 2,
             (DbrCategory::Graphics, DbrBasicType::Char) => 1,
             (DbrCategory::Control, DbrBasicType::Char) => 1,
             _ => 0,
@@ -1434,4 +1424,69 @@ mod tests {
         );
         assert!("DBR_CLASS_INT".parse::<DbrType>().is_err());
     }
+
+    /// Test the bytes of a numeric type against its structures in EPICS's `db_access.h`
+    ///
+    /// The fields have the same order in all of them, but only the floating point ones have
+    /// a precision, which is followed by padding. `offsets` are where the value starts in
+    /// the `GR` and `CTRL` structures, as given by `dbr_value_offset`.
+    macro_rules! test_numeric_layout {
+        ($name:ident, $variant:ident, $typ:ty, [$($precision:ident: $bytes:expr)?], $offsets:expr) => {
+            #[test]
+            fn $name() {
+                let number = |n: i8| (n as $typ).to_be_bytes();
+                let status = Status {
+                    status: 3,
+                    severity: 2,
+                };
+                let graphics = DbrGraphics::$variant {
+                    units: "degrees".to_string(),
+                    limits: Limits {
+                        display_limits: (-10 as $typ, 10 as $typ),
+                        alarm_limits: (-8 as $typ, 8 as $typ),
+                        warning_limits: (-6 as $typ, 6 as $typ),
+                    },
+                    $($precision: 4,)?
+                };
+                let control = DbrControl::$variant(9 as $typ, 9 as $typ);
+                let value = DbrValue::$variant(vec![1 as $typ, 2 as $typ]);
+
+                let mut gr = vec![0, 3, 0, 2];
+                $(gr.extend::<[u8; 4]>($bytes);)?
+                gr.extend(b"degrees\0");
+                // Upper and lower display, upper alarm, upper and lower warning, lower alarm
+                gr.extend([10, -10, 8, 6, -6, -8].into_iter().flat_map(number));
+                let mut ctrl = gr.clone();
+                // Upper and lower control
+                ctrl.extend([9, 9].into_iter().flat_map(number));
+
+                let dbrs = [
+                    Dbr::Graphics {
+                        status,
+                        graphics: graphics.clone(),
+                        value: value.clone(),
+                    },
+                    Dbr::Control {
+                        status,
+                        graphics,
+                        control,
+                        value,
+                    },
+                ];
+                for ((dbr, mut expected), offset) in dbrs.iter().zip([gr, ctrl]).zip($offsets) {
+                    // Only Char has padding here, as everything else is already aligned
+                    let padding = if size_of::<$typ>() == 1 { 1 } else { 0 };
+                    assert_eq!(expected.len() + padding, offset);
+                    expected.resize(offset, 0);
+                    expected.extend([1, 2].into_iter().flat_map(number));
+                    assert_eq!(dbr.to_bytes(None), (2, expected), "{:?}", dbr.data_type());
+                }
+            }
+        };
+    }
+    test_numeric_layout!(char_metadata_layout, Char, i8, [], [19, 21]);
+    test_numeric_layout!(int_metadata_layout, Int, i16, [], [24, 28]);
+    test_numeric_layout!(long_metadata_layout, Long, i32, [], [36, 44]);
+    test_numeric_layout!(float_metadata_layout, Float, f32, [precision: [0, 4, 0, 0]], [40, 48]);
+    test_numeric_layout!(double_metadata_layout, Double, f64, [precision: [0, 4, 0, 0]], [64, 80]);
 }
