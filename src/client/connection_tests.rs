@@ -15,9 +15,12 @@ use crate::{
         ConnectionWatcher, RepeaterMode,
     },
     dbr::{Dbr, DbrCategory, DbrType, DbrValue},
-    messages::{self, AsBytes, ErrorCondition, Message, parse_search_packet},
+    messages::{self, AsBytes, ErrorCondition, Message},
     providers::IntercomProvider,
-    utils::{connected_client_server, test::SubscriptionTracker},
+    utils::{
+        connected_client_server,
+        test::{SubscriptionTracker, answer_search},
+    },
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -56,14 +59,8 @@ async fn directed_client(port: Arc<AtomicU16>) -> Client {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap();
     tokio::spawn(async move {
-        let mut buf = vec![0; 0xFFFF];
         loop {
-            let (size, from) = socket.recv_from(&mut buf).await.unwrap();
-            for search in parse_search_packet(&buf[..size]).unwrap() {
-                let mut reply = messages::Version::default().as_bytes();
-                reply.extend(search.respond(None, port.load(SeqCst), true).as_bytes());
-                let _ = socket.send_to(&reply, from).await;
-            }
+            answer_search(&socket, || port.load(SeqCst)).await;
         }
     });
     ClientBuilder::new()

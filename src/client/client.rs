@@ -2268,11 +2268,9 @@ mod tests {
     };
     use crate::client::RepeaterMode;
     use crate::dbr::DbrCategory;
-    use crate::messages::{
-        self, AsBytes, CAMessage, RepeaterConfirm, RepeaterRegister, RsrvIsUp, parse_search_packet,
-    };
+    use crate::messages::{AsBytes, CAMessage, RepeaterConfirm, RepeaterRegister, RsrvIsUp};
     use crate::providers::IntercomProvider;
-    use crate::utils::connected_client_server;
+    use crate::utils::{connected_client_server, test::answer_search};
     use crate::{Client, ServerBuilder};
     use tokio::{
         net::{TcpListener, UdpSocket},
@@ -2412,12 +2410,7 @@ mod tests {
         // Fail to connect until it waits for four seconds
         let mut buf = [0; 100];
         for _ in 0..3 {
-            let (size, from) = search.recv_from(&mut buf).await.unwrap();
-            for request in parse_search_packet(&buf[..size]).unwrap() {
-                let mut reply = messages::Version::default().as_bytes();
-                reply.extend(request.respond(None, port, true).as_bytes());
-                search.send_to(&reply, from).await.unwrap();
-            }
+            answer_search(&search, || port).await;
         }
         // Not until the last of those has failed
         tokio::time::sleep(Duration::from_millis(500)).await;

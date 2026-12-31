@@ -8,8 +8,9 @@ use crate::{
         GetError, RepeaterMode,
     },
     dbr::DbrBasicType,
-    messages::{self, AsBytes, Message, parse_search_packet},
+    messages::{self, AsBytes, Message},
     providers::IntercomProvider,
+    utils::test::answer_search,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -65,14 +66,8 @@ async fn states(outage: Option<(Duration, Duration)>) -> Vec<(ConnectionState, D
         )
     });
     tokio::spawn(async move {
-        let mut buf = vec![0; 0xFFFF];
         loop {
-            let (size, from) = search.recv_from(&mut buf).await.unwrap();
-            for request in parse_search_packet(&buf[..size]).unwrap() {
-                let mut reply = messages::Version::default().as_bytes();
-                reply.extend(request.respond(None, proxy_port, true).as_bytes());
-                search.send_to(&reply, from).await.unwrap();
-            }
+            answer_search(&search, || proxy_port).await;
         }
     });
 
@@ -114,13 +109,7 @@ async fn time_to_fail(open_channel: bool) -> Duration {
     let search = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let search_address = search.local_addr().unwrap();
     tokio::spawn(async move {
-        let mut buf = vec![0; 0xFFFF];
-        let (size, from) = search.recv_from(&mut buf).await.unwrap();
-        for request in parse_search_packet(&buf[..size]).unwrap() {
-            let mut reply = messages::Version::default().as_bytes();
-            reply.extend(request.respond(None, port, true).as_bytes());
-            search.send_to(&reply, from).await.unwrap();
-        }
+        answer_search(&search, || port).await;
     });
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
