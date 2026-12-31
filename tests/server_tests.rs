@@ -176,6 +176,34 @@ async fn test_read_written_strings() {
     assert_eq!(pv.load(), "Atest");
 }
 
+#[tokio::test]
+async fn class_name_of_every_type() {
+    use epicars::dbr::{Dbr, DbrCategory, DbrValue};
+
+    let mut provider = IntercomProvider::new();
+    provider.add_pv("NUMBER", 0i32).unwrap();
+    provider.add_pv("STRINGS", vec!["a".to_string()]).unwrap();
+    provider
+        .build_pv("NAMED", 0.0)
+        .class_name("motor")
+        .build()
+        .unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    for (name, expected) in [
+        ("NUMBER", "longout"),
+        ("STRINGS", "waveform"),
+        ("NAMED", "motor"),
+    ] {
+        let get = client.get_kind(name, DbrCategory::ClassName);
+        let dbr = tokio::time::timeout(Duration::from_secs(2), get)
+            .await
+            .expect("no answer")
+            .unwrap();
+        let expected = DbrValue::String(vec![expected.to_string()]);
+        assert_eq!(dbr, Dbr::ClassName(expected), "{name}");
+    }
+}
+
 /// Anything over 64 kB needs a different message header
 #[tokio::test]
 async fn test_large_array() {
