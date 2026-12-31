@@ -75,13 +75,14 @@ use std::{
 use crate::messages::ErrorCondition;
 
 // Constants from EPICS
+const MAX_STRING_SIZE: usize = 40;
 const MAX_UNITS_SIZE: usize = 8;
 const MAX_ENUM_STRING_SIZE: usize = 26;
 const MAX_ENUM_STATES: usize = 16;
 
-/// Encode a String to a fixed-maximum-length byte array
+/// Encode a String to go in a field of `max_length` bytes, leaving space for a final null
 ///
-/// Problem: We want to convert a string to a byte sequence but never a length >
+/// Problem: We want to convert a string to a byte sequence but never a length >=
 /// 40 (the fixed length of EPICS CA Strings). But we can't convert and truncate
 /// because although we don't _expect_ to ever handle non-ASCII it technically
 /// isn't guaranteed. So, convert one-character-at-a-time until the length would
@@ -309,8 +310,8 @@ impl DbrValue {
                 DbrValue::String(val) => val
                     .iter()
                     .flat_map(|v| {
-                        let mut buf = string_to_fixed_length_bytes(v, 39);
-                        buf.resize(40, 0u8);
+                        let mut buf = string_to_fixed_length_bytes(v, MAX_STRING_SIZE);
+                        buf.resize(MAX_STRING_SIZE, 0u8);
                         buf
                     })
                     .collect(),
@@ -1324,6 +1325,22 @@ mod tests {
         let re_s = as_char.convert_to(DbrBasicType::String).unwrap();
 
         assert_eq!(s, re_s);
+    }
+
+    #[test]
+    fn string_lengths() {
+        // The last of the 40 bytes is always null, and characters are never cut in half
+        for (text, expected) in [
+            ("x".repeat(39), "x".repeat(39)),
+            ("x".repeat(41), "x".repeat(39)),
+            ("x".repeat(38) + "é", "x".repeat(38)),
+            ("x".repeat(37) + "é", "x".repeat(37) + "é"),
+        ] {
+            let (count, bytes) = DbrValue::String(vec![text]).to_bytes(None);
+            assert_eq!((count, bytes.len()), (1, 40));
+            assert_eq!(bytes[expected.len()..], vec![0; 40 - expected.len()]);
+            assert_eq!(bytes[..expected.len()], *expected.as_bytes());
+        }
     }
 
     #[test]
