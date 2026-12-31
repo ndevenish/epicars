@@ -7,6 +7,8 @@ server, a client and a CA repeater. It does not use the C library from epics-bas
 rules and the design decisions. Read the relevant step before starting on one, and tick items off
 there.
 
+Add anything that users would notice to [CHANGELOG.md](CHANGELOG.md), in the same PR.
+
 ## Commands
 
 ```bash

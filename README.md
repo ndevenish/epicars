@@ -121,7 +121,8 @@ What this doesn't do (yet):
   async runtime, specifically [Embassy] for embedded usage, but the only evidence
   of this so far is lightly in some of the design decisions.
 
-Plans for embedded usage and for PVAccess are in the [roadmap](docs/roadmap.md).
+Plans for embedded usage and for PVAccess are in the [roadmap](docs/roadmap.md). See the
+[changelog](CHANGELOG.md) for what to change when upgrading from 0.1.
 
 
 [EPICS CA protocol]:

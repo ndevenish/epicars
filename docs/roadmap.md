@@ -43,31 +43,6 @@ Known gaps in metadata, addressed by 1A.5 to 1A.7, 2A, 3.7c and 6.3:
 - `Watcher` and `Subscription` give only the value, not its alarm or timestamp.
 - The server ignores the event mask, so every subscriber gets every update.
 
-For the release notes, as there is no changelog until 1C.3:
-
-- `Client::new()` can take port 5065, or launch `caRepeater`. `ClientBuilder` can prevent this.
-- Several `watch` or `subscribe` calls for a PV share one subscription on the server, and later
-  ones start with the current value.
-- `get` can fail with `GetError::TimedOut`, and `put` with `PutError::TimedOut`. These types are
-  now exported, and an exhaustive `match` on them would need the new case.
-- The `messages` module is now private. Import `Access`, `ErrorCondition` and `MonitorMask` from
-  `providers`. The first two no longer convert from `u32`.
-- `BroadcastWatcher` shows the searches and beacons on the network.
-- `ClientBuilder::search_port`, and the port given to `Client::new_with`, used to be ignored.
-- `Provider::cancel_monitor_value` is now also called when a client closes a channel or disconnects,
-  and when the server stops.
-- Losing a client at the wrong moment no longer makes `ServerHandle::stop` and `join` panic.
-- Stopping a server, or dropping its `ServerHandle`, no longer cancels the token that was given to
-  `ServerBuilder::cancellation_token`. Cancelling the token still stops the server.
-- The default record type (`DBR_CLASS_NAME`) of a PV is now the same from `add_pv` as from
-  `build_pv`, and is an array type for every array. `add_pv` needs its type to implement
-  `DefaultEpicsClass`, as `build_pv(...).build()` already did.
-- A request for a channel that does not exist now gets an error, instead of a panic.
-- An error from `Provider::read_value` is now sent to the client, instead of disconnecting it.
-- Messages over 64 KB now work, in both the client and the server.
-- The client can read every `GR` and `CTRL` type, which used to panic. `DbrGraphics::Enum` now has
-  the choices.
-
 ## Working rules
 
 - One branch per step, from `main`. One commit per numbered item, with its tests.
@@ -363,12 +338,11 @@ provider interface and step 3 reorganises the crate. `Cargo.toml` already says 0
   `watch-broadcasts` shows searches and beacons whether `caRepeater`, our repeater or neither was
   already running, without stopping other clients from getting beacons, and the
   `Provider` example in the documentation only uses exported types.
-- [ ] **1C.3 Add a changelog**, starting from the notes in
-  [Where things stand](#where-things-stand). Cover everything since 0.1.2, with what has to change in
-  existing code, such as imports from `messages`. From then on, add to it with each change instead of to this document.
+- [x] **1C.3 Add a [changelog](../CHANGELOG.md)**, covering everything since 0.1.2, with what has to
+  change in existing code. From now on, add to it with each change instead of to this document.
 - [ ] **1C.4 Tag `0.2.0`** on `main`, without a `v`, like the earlier tags. First check that CI passes,
-  look at the open Dependabot alerts, and run `cargo publish --dry-run`. Publishing to crates.io
-  cannot be undone, so that is a separate decision.
+  look at the open Dependabot alerts, put the date in the changelog, and run
+  `cargo publish --dry-run`. Publishing to crates.io cannot be undone, so that is a separate decision.
   *Done when* the tag is on a commit of `main` where CI passes. Start step 2 after this.
 
 ## Step 2: merge the PVA work so far
