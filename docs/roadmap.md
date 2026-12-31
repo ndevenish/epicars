@@ -83,6 +83,7 @@ cargo check -p epicars-core --target thumbv8m.main-none-eabihf
 | The core logs through its own macros | `tracing-core` 0.1.37 needs compare-and-swap and `Arc`, which the RP2040 lacks, and has no option to substitute them |
 | Atomics and `Arc` come from `portable-atomic` with `critical-section` on microcontrollers | Neither target has `AtomicU64`; `thumbv6m` has no `Arc`. **Never enable its single-core option: the RP2040 has two cores** |
 | Alarms and metadata belong to the PV and travel with its value, not in separate PVs | Both protocols work this way, so one model serves both |
+| An alarm stays until the application clears it | A routine update must not hide a fault |
 | The application sets alarms. Deriving them from limits is optional, and comes later | Avoids rebuilding the EPICS record system |
 | A `Client` speaks one protocol, chosen when it is built; both kinds return the same `Watcher` | Searching both needs a rule for PVs that answer on both. Left for later |
 
@@ -379,11 +380,13 @@ proposals.
   fixed after this, but EPICS allows it to change, so do not make that impossible.
   *Done when* `libca` reads back everything that CA can carry, for each numeric type and enums.
 - [ ] **3.7b Let the application set alarms**: `store_with_alarm(value, alarm)` updates both at
-  once, and `set_alarm(alarm)` changes only the alarm. Decide whether a plain `store()` keeps or
-  clears the alarm, and document it. The numeric `status` means different things in CA and PVA,
+  once, and `set_alarm(alarm)` changes only the alarm. An alarm stays until the application changes
+  it: a plain `store()`, or a write from a client, keeps it. Document this, as EPICS records differ
+  by working out their alarm again each time they process. The numeric `status` means different things in CA and PVA,
   so store the cause in a neutral form and convert it for each. Only PVA can carry the message.
   An automatic `_RBV` PV has the same alarm.
-  *Done when* a CA monitor sees an alarm raised and cleared without the value changing, and
+  *Done when* a CA monitor sees an alarm raised, kept across a plain `store()` and a client's
+  write, and cleared, without needing the value to change, and
   `store_with_alarm` never shows the new value with the old alarm.
 - [ ] **3.7c Say what changed in each update**: any of value, alarm and property (metadata). CA
   compares this with the subscriber's event mask, and PVA uses it to mark the changed fields
@@ -393,14 +396,16 @@ proposals.
   |---|---|
   | Value, with the same alarm severity | Value |
   | Value, with a different alarm severity | Value and alarm |
+  | Alarm severity only | Alarm |
   | Metadata only | Property |
 
-  Check what an IOC does when only the alarm changes, as this was not tested. If a full queue
-  drops an update (3.6), carry its changes over to the next one, so that none are missed.
+  If a full queue drops an update (3.6), carry its changes over to the next one, so that none are
+  missed.
   *Done when* subscribers for value, alarm and property each get only their own events.
 - [ ] **3.7d Optional: alarms from limits.** Set the alarm from the limits in 3.7a, only for PVs
   that ask for it. Needs a severity for each limit, hysteresis, and a rule for combining this with
-  an alarm from 3.7b (normally, the most severe wins). Nothing else depends on this, so it can wait
+  an alarm from 3.7b (normally, the most severe wins). Each `store()` works this alarm out again, so
+  it clears itself, but never clears one from 3.7b. Nothing else depends on this, so it can wait
   until after step 5.
 - [ ] **3.8 Extract the CA server circuit and search responder:**
 
@@ -513,7 +518,6 @@ The CA client moves first, so that the PVA client is written once, in the final 
 - Where will the EPICS and pvxs tools run for interop tests? Needed before 4.1. For CA, the
   `pyepics` and `epicscorelibs` packages from PyPI provide `libca` and an IOC, and were used to find
   1A.5 to 1A.7. `p4p` should do the same for PVA, but failed to start on a machine without IPv6.
-- Should a plain `store()` keep or clear an alarm? Needed by 3.7b.
 
 ## Appendix: the `Monitor` prototype
 
