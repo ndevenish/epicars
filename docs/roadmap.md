@@ -45,7 +45,7 @@ Known gaps in metadata, addressed by 1A.5 to 1A.7, 2A, 3.7c and 6.3:
 ## Working rules
 
 - One branch per step, from `main`. One commit per numbered item, with its tests.
-- Write the failing test first for every bug in step 1.
+- Write the failing test first for every bug.
 - Tests bind ephemeral ports and turn beacons off (see `connected_client_server`). Clients in
   tests use `RepeaterMode::RegisterOnly`, or another repeater port, to leave the real one alone.
 - An item is done when its "Done when" holds **and** these pass:
@@ -81,268 +81,45 @@ cargo check -p epicars-core --target thumbv8m.main-none-eabihf
 
 ---
 
-## Step 0: housekeeping
+## Steps 0 to 1C: done
 
-- [x] **0.1 Ignore `tools/captures/` on `main`.** It is only ignored on `claude_pva`, and
-  that branch's notes say the captures contain a username and hostname.
-  *Done when* `git check-ignore tools/captures` succeeds on `main`.
+These fixed the client and server, and released them as 0.2.0. What changed is in the
+[changelog](../CHANGELOG.md), and the full text of each item is in this file at the `0.2.0` tag.
+Later steps refer to some of them by number:
 
-## Step 1: client fixes and connection state
+| Items | What they did |
+|---|---|
+| 0.1 | Ignored captures, which contain a username and hostname |
+| 1.1 to 1.6, 1.10 | Fixed ways for the client to get stuck, or to receive updates twice |
+| 1.7 to 1.9 | Added `ConnectionState`, including `Unresponsive` |
+| 1.11 | Search again as soon as a beacon shows that a server has appeared |
+| 1.12 | Added time limits for requests |
+| 1.13 to 1.16 | Added the CA repeater, and `RepeaterMode` |
+| 1A.1 to 1A.4 | Fixed the four failures from the [review](roadmap-review.md) |
+| 1A.5 to 1A.7 | Fixed the `GR` and `CTRL` types |
+| 1B | Checked the client and repeater against epics-base |
+| 1C | Documentation, private `messages` (1C.2), changelog and release |
 
-Branch `connection-state`. The bugs come first because each one makes the state wrong.
+Still true, and to be kept by later steps:
 
-- [x] **1.1 Parse command 26 as `CreateChannelFailure`.** `messages.rs:465` and `:641` match
-  21, which is `HOST_NAME`; the struct itself already uses 26.
-  *Done when* the message round-trips through both parsers.
+- **Retries:** failed connections and subscriptions are retried after a delay for each PV, which
+  doubles from 1 to 30 seconds. A beacon from a new server ends the delay, at most once a second,
+  and slightly spread out between clients.
+- **Writes** have no time limit once sent, as they can take minutes, such as to move a motor.
+- **Joining a subscription:** later calls for the same PV share it, and start with the current value.
+  Receive from the channel before copying the latest value, which can repeat one but not miss one.
+- **The repeater must own port 5065.** Sharing it stops other clients from getting beacons (#5).
+  `caRepeater` is preferred to our own, because it outlives us, and C clients do not notice when a
+  repeater goes away.
+- **There is no mode to listen for beacons without forwarding them.** A container with its own
+  network does not need it, and one that shares the network of the host must not do it.
 
-- [x] **1.2 One bad message must not end the circuit.** The client logs a decode error and
-  carries on (`client.rs`, `circuit_lifecycle`), but `FramedRead` ends the stream after any
-  error. Have `ClientMessage`'s decoder skip messages it does not know or cannot parse, since
-  the framing is still good. Also remove its `.unwrap()` on `RawMessageDecoder`: broken
-  framing should close the circuit, not panic.
-  *Done when* a circuit still answers reads after receiving an unknown command.
-  *Also fixed here:* messages over 64 KB were framed wrongly in both directions. Skipping bad
-  messages would have turned that from a reconnect into silence.
+Still to do:
 
-- [x] **1.3 Survive a refused channel.** 1.1 exposes two panics:
-  - `CreateChannelFailure` (`client.rs:713`) removes the channel but leaves its
-    `channel_lookup` entry, so the next request for that PV unwraps `None`.
-  - `subscribe_spawn` has an `.expect` for this case (`client.rs:331`).
-
-  A refused `get`/`put` returns an error. A refused subscription goes back to searching,
-  using the backoff from 1.4.
-  *Done when* a server that refuses one PV and later accepts it: keeps serving other PVs on
-  the same circuit throughout, sees no reconnects, and ends up with a working watcher.
-  (Before the fix: about 580 connections in 0.5 s.)
-
-- [x] **1.4 Recover from a failed connect, with backoff.** `CircuitOpenFailed`
-  (`client.rs:1330`) leaves the `Pending` entry in `circuits` and the address in `known_ioc`,
-  and moves subscriptions to `searching_for_pv` without starting a search. Clear both, and
-  search again after a per-PV delay that doubles from 1 s to 30 s and resets on success.
-  Use the same delay whenever a circuit closes before delivering a value.
-  *Done when* a watcher recovers after its first search result pointed at a closed port, and
-  a server that always refuses connections sees a bounded number of attempts.
-
-- [x] **1.5 Always report a dead circuit.** `CircuitClosed` is sent at the end of
-  `circuit_lifecycle`, so a panic there would leave subscribers `Connected` for ever. Send it
-  from a drop guard. Also, a failed write logs "aborting" (`client.rs:477`) but does not
-  break the loop; make it do so.
-  *Done when* a test that kills the circuit task sees `CircuitClosed`.
-
-- [x] **1.6 One server subscription per PV.** Every `watch`/`subscribe` call sends another
-  `EventAdd` into the same shared channel, so two calls deliver each update twice. Send only
-  the first. Four things to get right:
-  - A late `Subscription` must still get the current value first, as it does now. Subscribe
-    to the broadcast, *then* copy the latest value: this can repeat a value but not miss one.
-  - A late `Watcher` must see that value as changed: call `mark_changed()`.
-  - Only reuse a value while the subscription is live. After every receiver has gone, the
-    stored value is stale. `watch::Sender::send` also stores nothing when it has no
-    receivers, so use `send_replace`.
-  - The circuit drops a subscription with no listeners without telling `ClientInternal`,
-    which then resubscribes on every reconnect. Report it, and subscribe again if a new
-    receiver appeared meanwhile.
-
-  *Done when* two calls cause one `ServerEvent::Subscribe` and one copy of each update, and
-  `test_monitor_drop_reconnect` passes unchanged.
-
-- [x] **1.7 Add `ConnectionState`.**
-
-  ```rust
-  #[non_exhaustive]
-  pub enum ConnectionState { Connecting, Connected, Unresponsive, Disconnected }
-
-  impl<T> Watcher<T> {
-      pub fn connection(&self) -> ConnectionWatcher; // current(), changed(), wait_for()
-      pub fn is_connected(&self) -> bool;
-  }
-  ```
-
-  Offer the same on `Subscription`. Wrap the tokio receiver rather than exposing it, and keep
-  CA types out of the signatures, so PVA and Embassy can use the same API.
-
-  | State | Set when |
-  |---|---|
-  | `Connecting` | No value has ever arrived |
-  | `Connected` | An update arrives, after its value is published. Only notify on a real change |
-  | `Disconnected` | The circuit closes, or the server ends the subscription (empty `EventAddResponse`, `ServerDisconnect`). `ServerDisconnect` is parsed but unhandled today; it must also trigger a new search |
-
-  A `Watcher` from `Intercom::watch` is always `Connected`. The last value stays readable
-  while disconnected. Dropping the `Client` still closes the channel, as now.
-  *Done when* a test sees `Connecting`, `Connected`, `Disconnected`, `Connected` across a
-  server restart, with the new value readable at the second `Connected`.
-
-- [x] **1.8 Add `Unresponsive`.** A server that vanishes without closing TCP is only noticed
-  after `EPICS_CA_CONN_TMO` (30 s). When an echo goes unanswered for 5 s, mark that circuit's
-  subscriptions `Unresponsive`; any message returns them to `Connected`. Sending the echo is
-  not itself a sign of trouble, as idle circuits do it routinely.
-  *Done when* a proxy that stops forwarding produces `Unresponsive` then `Disconnected`, an
-  idle healthy circuit produces neither, and a proxy that resumes returns to `Connected`.
-
-- [x] **1.9 Document it.** Show the state in `examples/camonitor.rs`. Correct the
-  `Client::subscribe` docs, which promise a `None` message on disconnect that is never sent.
-- [x] **1.10 Remove the other ways to get stuck.** Found by checking after the rest was done:
-  - Searches were sent as one packet, and failing to send it ended all searching for good.
-    Losing a server with a few hundred PVs was enough. Split them up, and survive errors.
-  - The addresses to search were only looked up at startup. Refresh them.
-  - Text that is not UTF-8, or an array of enums, panicked and closed the circuit every time.
-  - `CA_PROTO_ERROR` was ignored, and so were requests on a channel that the server closed.
-    Both left the caller waiting.
-- [x] **1.11 Reconnect as soon as a server returns.** A beacon from a new server, or with an ID
-  out of sequence, repeats all unanswered searches and ends any delay before subscribing again.
-  This is at most once a second, and slightly spread out between clients. It needs a CA repeater
-  on the same host, see below. Without beacons, it can still take about 16 seconds.
-- [x] **1.12 Time limit for requests.** Reads, and opening a channel to write, fail with
-  `TimedOut` after the connection timeout. Waiting for a write to complete has no limit, as it can
-  legitimately take minutes, e.g. to move a motor.
-
-### CA repeater
-
-Beacons arrive on UDP port 5065, which only one program on a host can own. That is the repeater,
-and it passes them on to every client there. Before these, we only registered with one that
-already existed, so on a host without epics-base we got no beacons, and 1.11 did nothing.
-
-- [x] **1.13 Write a repeater.** Bind port 5065 exclusively, as sharing it breaks other clients
-  (PR #5). Confirm registrations, which must come from this host, and pass on every beacon to
-  every registered client. Fill in the server's address if the beacon leaves it out, because
-  forwarding hides who sent it. Forget clients that have gone: the usual check is whether their
-  port can be bound, which means that they have. (The protocol document has this backwards.)
-  Failing to send to one client must not affect the others.
-- [x] **1.14 Make sure that there is a repeater.** At startup, and again at each registration, so
-  that a repeater which goes away is replaced:
-  1. If port 5065 is in use, register with whatever has it. Warn if it never confirms.
-  2. Otherwise look for `caRepeater` on the `PATH`, start it detached from us, and register. As
-     it outlives us, C clients keep getting beacons after we exit. They are the ones that would
-     not notice a repeater going away, and are mostly on hosts that have this installed.
-  3. If there is none, or it does not confirm within a few seconds, become the repeater, for as
-     long as the client is running. Other epicars clients will take over when it stops.
-
-  If two clients do this at once, whichever fails to bind the port registers with the other.
-- [x] **1.15 Let the application choose**, when building the client:
-  - *Automatic*, the default: all of 1.14.
-  - *No launching*: never start another program, but still become the repeater if needed.
-  - *Register only*: what we do now, for where the repeater is managed separately.
-
-  There is no mode for listening without forwarding. A container with its own network does not
-  need one, as the client finds the port free and becomes the repeater, and this still works if
-  another client starts later. A container that shares the host's network must not do it.
-- [x] **1.16 Standalone repeater program**, a thin wrapper around 1.13, for hosts that should
-  always have one but do not have epics-base.
-
-*Done when* beacons reach two epicars clients on a host with no `caRepeater`, and still reach the
-second after the first one stops; and, with epics-base, `caRepeater` gets started, outlives the
-client, and works for both kinds of client. **The second part needs a machine with epics-base**,
-and has not been done: `tests/repeater_tests.rs` launches a stand-in for `caRepeater` instead.
-Use a different port in tests, so that they do not disturb a real repeater.
-
-## Step 1A: CA correctness
-
-Keep [the four reproductions](roadmap-review.md#appendix-regression-patch) as regression
-tests for 1A.1 to 1A.4. Items 1A.5 to 1A.7 were found later, and need failing tests first.
-A failing test establishes the bug. Tick each item only after the fix passes.
-
-- [x] **1A.1 Deliver updates across PVs under load.** Keep `store()` synchronous. A full
-  circuit queue of notifications for A must still let the server discover pending work for B.
-  *Done when* a burst filling the queue for A followed by one store to B delivers B's
-  new value without any further stores. Check the direct read and connection state too.
-- [x] **1A.2 Deliver prefixed updates.** Do not depend on the name in the notification, as
-  the provider's own name has no prefix. *Done when* subscribing to `PRE:A` for a provider exposing
-  `A` under `PRE:` returns both the initial value and the next update.
-- [x] **1A.3 Keep local watchers current.** Retain the latest store even with no receivers.
-  *Done when* a first watcher and one created after all others dropped both agree with
-  `load()` immediately and report connected.
-- [x] **1A.4 Retain partially read frames.** Keep framing state across monitor wakeups.
-  *Done when* an Echo split across a monitor update still gets its reply on that circuit.
-  Preserve the existing whole-frame test. Extend coverage to payload splits in 3.8.
-- [x] **1A.5 Fix the `GR` and `CTRL` layout for floats and doubles.** Two bytes of padding are
-  missing between the precision and the units. `GR_FLOAT` has them before the value instead.
-  `libca` reads every limit as `nan`, and a value of 2.5 as 0.0.
-  *Done when* tests check the bytes of every numeric `GR` and `CTRL` type against the layouts
-  in `db_access.h`, and `libca` reads back the right value and limits.
-- [x] **1A.6 Send the upper control limit before the lower.** They are swapped for every type.
-  *Done when* the tests for 1A.5 use different upper and lower limits, and pass.
-- [x] **1A.7 Do not panic on `GR` and `CTRL` requests for strings and enums.** They reach a
-  `todo!()`: requesting `CTRL_STRING` from a string array PV drops that client's connection. For
-  strings, both have the same layout as `STS_STRING`. For enums, send the list of choices, which
-  is empty until 2A.1. The client has a `todo!()` for parsing every `GR` and `CTRL` type; parse them.
-  *Done when* every combination of type and category round-trips through `Dbr`, and the circuit
-  still answers after each request.
-
-## Step 1B: external CA verification
-
-These checks need epics-base and a real network. Record tool versions and results before
-release. The scripted peers and repeater stand-in remain useful automated tests.
-
-- [x] **1B.1 IOC recovery.** Watch a real IOC, restart it with a different value and
-  confirm disconnect, rediscovery and a fresh value at the next `Connected`.
-- [x] **1B.2 Repeater lifetime and beacons.** On an isolated host with no repeater,
-  run the `camonitor` example with `-v`. Expect `Launched caRepeater` and, on IOC restart,
-  `may have just appeared`. Verify beacons reach both Rust and C clients and the external
-  repeater keeps working after the launching client exits.
-
-Results, 31 December 2026, at `3c736ef`: epics-base R7.0.11 (`softIoc`, `caRepeater`,
-`camonitor`, `casw`), rustc 1.100.1, Ubuntu 24.04 on aarch64. The IOC and the clients were in
-separate containers on a private Docker network, so search and beacons crossed a real network
-interface, but not physical hardware.
-
-- **1B.1:** the IOC was stopped with `SIGTERM` and `SIGKILL`, down for 60 to 90 seconds, and
-  restarted with a different value. An integer PV went to `Disconnected`, and was `Connected`
-  about 0.6 seconds after the restart, with the new value readable. After unplugging the IOC
-  from the network it went to `Unresponsive`, then `Disconnected` 10 seconds later, and recovered
-  in the same way.
-- **1B.2:** the first client logged `Launched caRepeater`, and each restart gave
-  `may have just appeared`. Beacons reached Rust clients and `casw`. The same `caRepeater`
-  carried on after the launching client was stopped with `SIGINT` to its process group.
-- **Found, and since fixed:** reading an ordinary string record as `String` failed with
-  `NoConvert`, as only `Char` arrays converted to `String` (#24). Writing text to one reported
-  success but stored the number of its first byte, as text was always sent as `Char` (#25).
-
-## Step 1C: release 0.2.0
-
-A release of the client and repeater, which are not in 0.1.2, before `claude_pva` changes the
-provider interface and step 3 reorganises the crate. Needs 1A and 1B first.
-
-- [x] **1C.1 Go through the documentation, now that there is a client.** It was mostly written when
-  this was only a server.
-  - `cargo test` compiles the examples in the README, and runs the example of a `Provider`.
-  - The `missing_docs` lint is on for the whole crate except `dbr`, which has 83 public items without
-    documentation. Those can wait, as steps 2A and 3 change that module.
-  - It says what does not work yet, including that alarms and metadata cannot be set until 2A.
-- [x] **1C.2 Make `messages` private.** It is the raw CA protocol, which users should not need or
-  depend on.
-  - Three of its types are needed to write a `Provider`: `Access`, `ErrorCondition` and
-    `MonitorMask`. Export them from `providers`, until 3.7 replaces them.
-  - Remove the `linear-caget` example, which builds raw messages to do what `caget` does. Examples
-    should show the `Client` and server, so that they can work for PVA as well as CA.
-  - Keep `watch-broadcasts`, which is useful for finding network problems. It only needs to know who
-    searched for which names, and which servers sent beacons. Offer that as a small public type, such
-    as `BroadcastWatcher` returning `Search` and `Beacon` events, with nothing specific to CA. PVA has
-    the same two, so 4.4 can add them.
-    - It must work with a CA repeater. Today it opens port 5065 as shared, so it stops with an error
-      if a repeater is running, and otherwise breaks other clients (1.13). Register with the repeater
-      for beacons, with the same `RepeaterMode` choices as the `Client`.
-    - A repeater only passes on beacons, so searches still need port 5064. Share that with any server
-      on the same host, and check that the server still gets every search.
-    - Fix the example using a whole CPU core while waiting, and panicking on a bad beacon.
-  - Move `connection_tests.rs` and `unresponsive_tests.rs` into `src/`, as they use raw messages to
-    imitate servers. `repeater_tests.rs` must stay in `tests/`, as it runs the repeater program, so
-    write out the bytes of the few messages that it needs.
-  - Export the errors that users can receive but not name: `SubscriberRecvError`,
-    `SubscriberTryRecvError` and `CouldNotFindError`.
-
-  Best done in 0.2.0, which already breaks existing code, but do not hold up the release for it. Both
-  examples and the public module can stay for 0.2.0 if needed, but deal with them before step 3. In that case,
-  say in the changelog that `messages` will become private. Export the types and errors either way.
-  *Done when* the module is private, all of the existing tests still run and pass,
-  `watch-broadcasts` shows searches and beacons whether `caRepeater`, our repeater or neither was
-  already running, without stopping other clients from getting beacons, and the
-  `Provider` example in the documentation only uses exported types.
-- [x] **1C.3 Add a [changelog](../CHANGELOG.md)**, covering everything since 0.1.2, with what has to
-  change in existing code. From now on, add to it with each change instead of to this document.
-- [x] **1C.4 Tag `0.2.0`** on `main`, without a `v`, like the earlier tags. First check that CI passes,
-  look at the open Dependabot alerts, put the date in the changelog, and run
-  `cargo publish --dry-run`. Publishing to crates.io cannot be undone, so that is a separate decision.
-  *Done when* the tag is on a commit of `main` where CI passes. Start step 2 after this.
-  Tagged at `980bd93`, and also published to crates.io.
+- `dbr` is the only module without the `missing_docs` lint, with 83 public items to document. This
+  waits for steps 2A and 3, which change it.
+- 1B used epics-base R7.0.11 with containers on a private network. It has not been tried over
+  physical hardware.
 
 ## Step 2: merge the PVA work so far
 
