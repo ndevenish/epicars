@@ -11,6 +11,9 @@ use crate::dbr::{DbrBasicType, DbrValue, MAX_STRING_SIZE};
 ///
 /// A [`DbrValue`] is sent as whatever type it is, so one made from a `&str` is a `Char` array,
 /// and not text.
+///
+/// This type is temporary: it is expected to be replaced by a protocol-neutral value type. Pass
+/// values to [`Client::put`](crate::Client::put) directly, and avoid naming this type.
 #[derive(Debug, Clone)]
 pub struct PutValue {
     value: DbrValue,

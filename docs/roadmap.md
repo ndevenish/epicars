@@ -593,7 +593,9 @@ The CA client moves first, so that the PVA client is written once, in the final 
 - [ ] **6.3 Make `Watcher` and `Subscription` protocol-neutral**, holding a neutral value with
   its metadata. Let applications read the alarm, timestamp and metadata, which `Watcher` and
   `Subscription` discard today. Subscribe to alarm changes as well as values, and fetch the
-  metadata on connecting, as CA value updates do not include it.
+  metadata on connecting, as CA value updates do not include it. Make `put` take a neutral value
+  in place of `PutValue`, including from references (`&i32`, `&Vec<f64>`) as it does now, and
+  keep the CA rule that text goes to a `Char` PV as bytes and to anything else as a string.
   *Done when* a watcher sees an alarm change without a new value, the desktop client
   runs on 6.1 to 6.3 and every step 1 test still passes.
 - [ ] **6.4 PVA client**: search, connection validation, get, put, monitor and introspection,

@@ -1854,6 +1854,7 @@ impl From<CouldNotFindError> for GetError {
 }
 
 #[derive(thiserror::Error, Debug, Clone)]
+#[non_exhaustive]
 pub enum PutError {
     #[error("The internal client has closed")]
     Closed,
