@@ -406,8 +406,22 @@ proposals.
 - [ ] **3.7d Optional: alarms from limits.** Set the alarm from the limits in 3.7a, only for PVs
   that ask for it. Needs a severity for each limit, hysteresis, and a rule for combining this with
   an alarm from 3.7b (normally, the most severe wins). Each `store()` works this alarm out again, so
-  it clears itself, but never clears one from 3.7b. Nothing else depends on this, so it can wait
-  until after step 5.
+  it clears itself, but never clears one from 3.7b.
+
+  Add a setting for each PV, `latch_alarm(true)`, off by default, which keeps the worst severity
+  since the alarm was last cleared. `clear_alarm()` drops the latched alarm and checks the current
+  value again, so the alarm stays if the value is still out of range. It does not affect an alarm
+  from 3.7b. Nothing else depends on this item, so it can wait until after step 5.
+  *Done when* a value that goes out of range and back clears its alarm without latching, and keeps
+  it with latching until `clear_alarm()`, which has no effect while still out of range.
+- [ ] **3.7e Optional: PVs to reset latched alarms.** Let a client call `clear_alarm()` from 3.7d by
+  writing to a PV. It acts like a button: writing 1 clears the alarm, then it returns to 0. Off by
+  default, because any client that can write to it can clear the alarm. It only applies to latched
+  alarms, as we cannot tell whether a fault reported through 3.7b has gone.
+  Decide when there is a real use for it between one for each PV, such as `alarm_reset(true)`
+  creating `TEMP_RESET` in the same way as `rbv(true)`, and one shared by several PVs, such as
+  `add_alarm_reset("DEVICE:RESET", ..)`. Sharing one suits operators better and needs fewer PVs.
+  *Done when* writing to it over CA clears a latched alarm, and over PVA once 4.5 is done.
 - [ ] **3.8 Extract the CA server circuit and search responder:**
 
   ```rust
