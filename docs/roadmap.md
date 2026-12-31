@@ -269,7 +269,7 @@ A failing test establishes the bug. Tick each item only after the fix passes.
   `libca` reads every limit as `nan`, and a value of 2.5 as 0.0.
   *Done when* tests check the bytes of every numeric `GR` and `CTRL` type against the layouts
   in `db_access.h`, and `libca` reads back the right value and limits.
-- [ ] **1A.6 Send the upper control limit before the lower.** They are swapped for every type.
+- [x] **1A.6 Send the upper control limit before the lower.** They are swapped for every type.
   *Done when* the tests for 1A.5 use different upper and lower limits, and pass.
 - [ ] **1A.7 Do not panic on `GR` and `CTRL` requests for strings and enums.** They reach a
   `todo!()`: requesting `CTRL_STRING` from a string array PV drops that client's connection. For
