@@ -731,6 +731,9 @@ impl DbrGraphics {
         out
     }
 }
+/// The lowest and highest values that can be written, in that order.
+///
+/// CA sends these the other way around.
 #[derive(Clone, Debug)]
 pub enum DbrControl {
     Enum,
@@ -758,11 +761,11 @@ impl DbrControl {
         match self {
             DbrControl::Enum => todo!(),
             DbrControl::String => todo!(),
-            DbrControl::Char(l, u) => [l, u].iter().flat_map(|v| v.to_be_bytes()).collect(),
-            DbrControl::Int(l, u) => [l, u].iter().flat_map(|v| v.to_be_bytes()).collect(),
-            DbrControl::Long(l, u) => [l, u].iter().flat_map(|v| v.to_be_bytes()).collect(),
-            DbrControl::Float(l, u) => [l, u].iter().flat_map(|v| v.to_be_bytes()).collect(),
-            DbrControl::Double(l, u) => [l, u].iter().flat_map(|v| v.to_be_bytes()).collect(),
+            DbrControl::Char(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
+            DbrControl::Int(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
+            DbrControl::Long(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
+            DbrControl::Float(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
+            DbrControl::Double(l, u) => [u, l].iter().flat_map(|v| v.to_be_bytes()).collect(),
         }
     }
 }
@@ -1448,7 +1451,7 @@ mod tests {
                     },
                     $($precision: 4,)?
                 };
-                let control = DbrControl::$variant(9 as $typ, 9 as $typ);
+                let control = DbrControl::$variant(-9 as $typ, 9 as $typ);
                 let value = DbrValue::$variant(vec![1 as $typ, 2 as $typ]);
 
                 let mut gr = vec![0, 3, 0, 2];
@@ -1458,7 +1461,7 @@ mod tests {
                 gr.extend([10, -10, 8, 6, -6, -8].into_iter().flat_map(number));
                 let mut ctrl = gr.clone();
                 // Upper and lower control
-                ctrl.extend([9, 9].into_iter().flat_map(number));
+                ctrl.extend([9, -9].into_iter().flat_map(number));
 
                 let dbrs = [
                     Dbr::Graphics {
