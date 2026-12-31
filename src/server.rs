@@ -19,15 +19,16 @@ use tokio::{
     },
     task::{JoinHandle, JoinSet},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_stream::StreamExt;
+use tokio_util::{codec::FramedRead, sync::CancellationToken};
 use tracing::{debug, error, trace, warn};
 
 use crate::{
     dbr::{Dbr, DbrType},
     messages::{
         self, AccessRights, AsBytes, CAMessage, CreateChannel, CreateChannelResponse, ECAError,
-        ErrorCondition, EventAddResponse, Message, MessageError, MonitorMask, ReadNotify,
-        ReadNotifyResponse, WriteNotify, parse_search_packet,
+        ErrorCondition, EventAddResponse, Message, MessageError, MonitorMask, RawMessageDecoder,
+        ReadNotify, ReadNotifyResponse, WriteNotify, parse_search_packet,
     },
     providers::{Provider, SubscriberId},
     utils::{
@@ -504,6 +505,11 @@ impl<L: Provider> Circuit<L> {
             lifecycle_events: lifecycle,
         };
 
+        // Anything else being ready interrupts reading a message, which could have only partly
+        // arrived. The decoder outlives the loop, so holds on to that part until next time.
+        let (incoming, mut stream) = stream.into_split();
+        let mut incoming = FramedRead::new(incoming, RawMessageDecoder);
+
         // Now, everything else is based on responding to events
         loop {
             tokio::select! {
@@ -525,13 +531,20 @@ impl<L: Provider> Circuit<L> {
                         panic!("Update monitor got all endpoints closed");
                     }
                 },
-                message = Message::read_server_message(&mut stream) => {
+                message = incoming.next() => {
+                    let message = match message {
+                        Some(Ok(raw)) => Message::from_raw_server_message(raw),
+                        Some(Err(io)) => {
+                            error!("{id}: IO Error reading server message: {io}");
+                            break;
+                        }
+                        // The client closed the connection
+                        None => break,
+                    };
                     let message = match message {
                         Ok(message) => message,
                         Err(MessageError::IO(io)) => {
-                            if io.kind() != io::ErrorKind::UnexpectedEof {
-                                error!("{id}: IO Error reading server message: {io}");
-                            }
+                            error!("{id}: IO Error reading server message: {io}");
                             break;
                         }
                         Err(MessageError::UnknownCommandId(command_id)) => {
@@ -1064,6 +1077,71 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_millis(100)) => (),
             m = client.next() => panic!("Got response: {m:?} after cancelling sub"),
         }
+    }
+
+    #[tokio::test]
+    async fn monitor_update_preserves_partial_echo() {
+        use crate::messages::AsBytes;
+        use tokio::time::timeout;
+
+        async fn receive(
+            client: &mut (impl StreamExt<Item = ClientItem> + Unpin),
+            context: &str,
+        ) -> ClientMessage {
+            timeout(Duration::from_secs(2), client.next())
+                .await
+                .expect(context)
+                .expect("circuit closed")
+                .unwrap()
+        }
+
+        let mut provider = IntercomProvider::new();
+        let pv = provider.add_pv("TEST", 0i16).unwrap();
+        let server = test_server(provider).await;
+        let mut client = bare_test_client(server.connection_port()).await;
+        timeout(Duration::from_secs(2), async {
+            client.do_handshake().await.unwrap();
+            let server_id = client.create_channel("TEST", 0).await;
+            let add = EventAdd {
+                data_type: "DBR_INT".parse().unwrap(),
+                data_count: 1,
+                server_id,
+                subscription_id: 0,
+                mask: MonitorMask::default(),
+            };
+            client.send(add.into()).await.unwrap();
+            assert!(matches!(
+                client.next().await.unwrap().unwrap(),
+                ClientMessage::EventAddResponse(_)
+            ));
+        })
+        .await
+        .expect("subscription setup timed out");
+
+        // Send a complete Echo and half of the next header in one write. On this
+        // single-threaded runtime the server reads up to the partial frame before
+        // yielding. The first reply synchronizes us without a fixed sleep.
+        let echo = Message::Echo.as_bytes();
+        let (start, end) = echo.split_at(echo.len() / 2);
+        client
+            .write_fragment(&[echo.as_slice(), start].concat())
+            .await;
+        assert!(matches!(
+            receive(&mut client, "first Echo timed out").await,
+            ClientMessage::Echo
+        ));
+
+        pv.store(1);
+        assert!(matches!(
+            receive(&mut client, "monitor update timed out").await,
+            ClientMessage::EventAddResponse(_)
+        ));
+
+        client.write_fragment(end).await;
+        assert!(matches!(
+            receive(&mut client, "lost partial Echo across monitor update").await,
+            ClientMessage::Echo
+        ));
     }
 
     /// Several subscriptions to one PV, over one or two channels of a single circuit
