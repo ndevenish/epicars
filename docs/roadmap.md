@@ -413,7 +413,8 @@ proposals.
   value again, so the alarm stays if the value is still out of range. It does not affect an alarm
   from 3.7b. Nothing else depends on this item, so it can wait until after step 5.
   *Done when* a value that goes out of range and back clears its alarm without latching, and keeps
-  it with latching until `clear_alarm()`, which has no effect while still out of range.
+  it with latching until `clear_alarm()`. While still out of range, `clear_alarm()` leaves the
+  severity that the current value calls for, e.g. a latched major alarm can drop to minor.
 - [ ] **3.7e Optional: PVs to reset latched alarms.** Let a client call `clear_alarm()` from 3.7d by
   writing to a PV. It acts like a button: writing 1 clears the alarm, then it returns to 0. Off by
   default, because any client that can write to it can clear the alarm. It only applies to latched
