@@ -309,6 +309,7 @@ impl DbrValue {
                 DbrValue::Enum(val) => val.to_be_bytes().to_vec(),
                 DbrValue::String(val) => val
                     .iter()
+                    .take(elements)
                     .flat_map(|v| {
                         let mut buf = string_to_fixed_length_bytes(v, MAX_STRING_SIZE);
                         buf.resize(MAX_STRING_SIZE, 0u8);
@@ -1340,6 +1341,17 @@ mod tests {
             assert_eq!((count, bytes.len()), (1, 40));
             assert_eq!(bytes[expected.len()..], vec![0; 40 - expected.len()]);
             assert_eq!(bytes[..expected.len()], *expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn string_array_counts() {
+        let value = DbrValue::String(vec!["one".into(), "two".into(), "three".into()]);
+        let (_, all) = value.to_bytes(None);
+        assert_eq!(all.len(), 120);
+        for (asked, sent) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
+            let (count, bytes) = value.to_bytes(NonZeroUsize::new(asked));
+            assert_eq!((count, bytes.as_slice()), (sent, &all[..40 * sent]));
         }
     }
 
