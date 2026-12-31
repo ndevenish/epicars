@@ -2019,8 +2019,8 @@ impl ClientBuilder {
     }
     /// The port to search on, instead of `EPICS_CA_SERVER_PORT` or 5064
     ///
-    /// This does not work yet, and has no effect. Set `EPICS_CA_SERVER_PORT`, or give the
-    /// port with each address to [`ClientBuilder::broadcast_to`].
+    /// This does not affect any addresses given to [`ClientBuilder::broadcast_to`], or that
+    /// have their own port in `EPICS_CA_ADDR_LIST`.
     pub fn search_port(mut self, port: u16) -> Self {
         self.search_port = port;
         self
@@ -2062,8 +2062,8 @@ impl Client {
     }
     /// Start a client that searches specific addresses, or the default ones if `None`
     ///
-    /// The `search_port` has no effect yet, see [`ClientBuilder::search_port`]. Use
-    /// [`ClientBuilder`] to change any other settings.
+    /// The `search_port` is only for the default ones, see [`ClientBuilder::search_port`].
+    /// Use [`ClientBuilder`] to change any other settings.
     pub async fn new_with(
         search_port: u16,
         broadcast_addresses: Option<Vec<SocketAddr>>,

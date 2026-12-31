@@ -41,7 +41,8 @@ const ADDRESS_REFRESH_PERIOD: Duration = Duration::from_secs(15);
 /// The next delay after that is about a second.
 const HURRIED_ATTEMPT: u32 = 5;
 
-type AddressSource = fn() -> Vec<SocketAddr>;
+/// Gets the addresses to search, given the port for any that do not have their own
+type AddressSource = fn(u16) -> Vec<SocketAddr>;
 
 /// Split messages up into packets, each starting with the version message that they need
 fn into_packets(messages: impl IntoIterator<Item = Message>) -> Vec<Vec<u8>> {
@@ -78,10 +79,7 @@ impl Default for SearcherBuilder {
             search_port: get_default_server_port(),
             stop_token: CancellationToken::new(),
             broadcast_addresses: None,
-            address_source: (
-                || get_target_broadcast_ips(get_default_server_port()),
-                ADDRESS_REFRESH_PERIOD,
-            ),
+            address_source: (get_target_broadcast_ips, ADDRESS_REFRESH_PERIOD),
             timeout: Some(Duration::from_secs(1)),
             bind_address: "0.0.0.0:0".parse().unwrap(),
             report_to: None,
@@ -95,8 +93,9 @@ impl SearcherBuilder {
     pub async fn start(self) -> Result<Searcher, io::Error> {
         let (send, request_recv) = mpsc::unbounded_channel();
         let (source, refresh_period) = self.address_source;
+        let port = self.search_port;
         let refresh = self.broadcast_addresses.is_none();
-        let addresses = self.broadcast_addresses.unwrap_or_else(source);
+        let addresses = self.broadcast_addresses.unwrap_or_else(|| source(port));
         let broadcast_addresses = Arc::new(Mutex::new(addresses));
         if refresh {
             tokio::spawn(
@@ -104,7 +103,7 @@ impl SearcherBuilder {
                     .clone()
                     .run_until_cancelled_owned(refresh_addresses(
                         broadcast_addresses.clone(),
-                        source,
+                        move || source(port),
                         refresh_period,
                     )),
             );
@@ -126,6 +125,10 @@ impl SearcherBuilder {
         self.stop_token = token.child_token();
         self
     }
+    /// The port to search on, instead of `EPICS_CA_SERVER_PORT` or 5064
+    ///
+    /// This does not affect any addresses given to [`SearcherBuilder::broadcast_to`], or that
+    /// have their own port in `EPICS_CA_ADDR_LIST`.
     pub fn search_port(mut self, port: u16) -> Self {
         self.search_port = port;
         self
@@ -153,7 +156,7 @@ impl SearcherBuilder {
 /// Keep up with changes to the network, including it not being there when we started
 async fn refresh_addresses(
     addresses: Arc<Mutex<Vec<SocketAddr>>>,
-    source: AddressSource,
+    source: impl Fn() -> Vec<SocketAddr> + Copy + Send + 'static,
     period: Duration,
 ) {
     loop {
@@ -638,13 +641,32 @@ mod test {
         assert!(ids.into_iter().eq(0..200));
     }
 
+    #[tokio::test]
+    async fn test_search_port_is_used() {
+        let incoming = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Both the first addresses, and those after refreshing
+        for period in [Duration::from_secs(60), Duration::from_millis(50)] {
+            let mut builder =
+                SearcherBuilder::new().search_port(incoming.local_addr().unwrap().port());
+            builder.address_source = (|port| vec![([127, 0, 0, 1], port).into()], period);
+            let searcher = builder.start().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            searcher.queue_search("TEST");
+            let mut buffer = [0u8; MAX_PACKET_SIZE];
+            tokio::time::timeout(Duration::from_secs(2), incoming.recv_from(&mut buffer))
+                .await
+                .expect("did not search on the chosen port")
+                .unwrap();
+        }
+    }
+
     /// Starting before the network does must not mean never finding anything
     #[tokio::test]
     async fn test_addresses_are_refreshed() {
         static ADDRESSES: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
         let mut builder = SearcherBuilder::new();
         builder.address_source = (
-            || ADDRESSES.lock().unwrap().clone(),
+            |_| ADDRESSES.lock().unwrap().clone(),
             Duration::from_millis(50),
         );
         let searcher = builder.start().await.unwrap();
