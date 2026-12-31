@@ -623,10 +623,19 @@ impl<L: Provider> Circuit<L> {
                         }
                     };
                     debug!("Circuit got update notification: {dbr:?}");
-                    let (item_count, data) = dbr
-                        .convert_to(subscription.data_type)
-                        .unwrap()
-                        .to_bytes(NonZeroUsize::new(subscription.data_count));
+                    let dbr = match dbr.convert_to(subscription.data_type) {
+                        Ok(dbr) => dbr,
+                        Err(e) => {
+                            response.push(Message::EventAddResponse(EventAddResponse::failure(
+                                subscription.data_type,
+                                subscription.subscription_id,
+                                e,
+                            )));
+                            continue;
+                        }
+                    };
+                    let (item_count, data) =
+                        dbr.to_bytes(NonZeroUsize::new(subscription.data_count));
                     response.push(Message::EventAddResponse(EventAddResponse {
                         data_type: subscription.data_type,
                         data_count: item_count as u32,
@@ -674,11 +683,10 @@ impl<L: Provider> Circuit<L> {
                 // Send back an initial value\
                 let name = channel.name.clone();
                 let value = self.do_read_dbr(&name, msg.data_type);
-                Ok(vec![
-                    msg.respond(&value)
-                        .map_err(MessageError::ErrorResponse)?
-                        .into(),
-                ])
+                let response = msg.respond(&value).unwrap_or_else(|e| {
+                    EventAddResponse::failure(msg.data_type, msg.subscription_id, e)
+                });
+                Ok(vec![response.into()])
             }
             Message::EventCancel(msg) => {
                 debug!("{id}: {}: Got {:?}", msg.server_id, msg);

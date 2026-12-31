@@ -1564,6 +1564,22 @@ impl CAMessage for EventAddResponse {
 }
 
 impl EventAddResponse {
+    /// Say why there is no value, without ending the subscription
+    pub fn failure(
+        data_type: DbrType,
+        subscription_id: u32,
+        status_code: ErrorCondition,
+    ) -> EventAddResponse {
+        EventAddResponse {
+            data_type,
+            data_count: 0,
+            subscription_id,
+            status_code,
+            // Clients must ignore this, but take having no data as the end of the subscription
+            data: vec![0; 8],
+        }
+    }
+
     pub fn cancel(&self, server_sid: u32) -> EventCancel {
         EventCancel {
             data_type: self.data_type,

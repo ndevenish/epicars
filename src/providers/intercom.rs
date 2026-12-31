@@ -572,13 +572,17 @@ impl Provider for IntercomProvider {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use futures::{SinkExt, StreamExt};
+
     use crate::{
         Provider,
-        dbr::DbrBasicType,
+        dbr::{Dbr, DbrBasicType, DbrType, DbrValue},
+        messages::{ClientMessage, ErrorCondition, EventAdd, Message, MonitorMask, ReadNotify},
         providers::{
             IntercomProvider,
             intercom::{Intercom, PV},
         },
+        utils::test::{bare_test_client, test_server},
     };
 
     #[test]
@@ -626,5 +630,105 @@ mod tests {
         let ic = p.add_pv("FLAG", false).unwrap();
         ic.store(false);
         assert_eq!(ic.load(), false);
+    }
+
+    /// Ask for every type and category from every type of PV, whether or not that makes sense
+    #[tokio::test]
+    async fn test_every_request_is_answered() {
+        let values = [
+            DbrValue::String(vec!["one".to_string(), "two".to_string()]),
+            DbrValue::Int(vec![1, 2]),
+            DbrValue::Float(vec![1.5, 2.5]),
+            DbrValue::Enum(1),
+            DbrValue::Char(vec![1, 2]),
+            DbrValue::Long(vec![1, 2]),
+            DbrValue::Double(vec![1.5, 2.5]),
+        ];
+        let every_type = || (0..35u16).map(|t| DbrType::try_from(t).unwrap());
+
+        for value in values {
+            let native_type = value.get_type();
+            let mut p = IntercomProvider::new();
+            let pv = Arc::new(Mutex::new(PV {
+                name: "TEST".to_owned(),
+                value: value.clone(),
+                ..Default::default()
+            }));
+            p.register_pv::<DbrValue>(pv.clone(), false, false).unwrap();
+            let server = test_server(p).await;
+            let mut client = bare_test_client(server.connection_port()).await;
+            client.do_handshake().await.unwrap();
+            let server_id = client.create_channel("TEST", 0).await;
+
+            let mut receive = async |request: Option<Message>| {
+                if let Some(request) = request {
+                    client.send(request).await.unwrap();
+                }
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.next())
+                    .await
+                    .expect("Timed out waiting for the server")
+                    .expect("The circuit closed")
+                    .unwrap()
+            };
+            let check = |kind: DbrType, count: u32, data: &[u8]| {
+                let dbr = Dbr::from_bytes(kind, count as usize, data).unwrap();
+                if kind.basic_type == native_type {
+                    assert_eq!(dbr.value(), &value, "{kind:?}");
+                }
+            };
+
+            for data_type in every_type() {
+                let read = ReadNotify {
+                    data_type,
+                    data_count: 0,
+                    server_id,
+                    client_ioid: 7,
+                };
+                match receive(Some(read.into())).await {
+                    ClientMessage::ReadNotifyResponse(r) => {
+                        assert_eq!(r.data_type, data_type);
+                        check(data_type, r.data_count, &r.data);
+                    }
+                    ClientMessage::ECAError(_) => {
+                        assert_ne!(data_type.basic_type, native_type, "{data_type:?}")
+                    }
+                    m => panic!("Unexpected answer to {data_type:?}: {m:?}"),
+                }
+            }
+
+            let check_update = |message| {
+                let ClientMessage::EventAddResponse(r) = message else {
+                    panic!("Expected a subscription update, got: {message:?}");
+                };
+                // Without any data, this would mean that the subscription has ended
+                assert!(!r.data.is_empty());
+                if r.status_code == ErrorCondition::Normal {
+                    check(r.data_type, r.data_count, &r.data);
+                } else {
+                    assert_ne!(r.data_type.basic_type, native_type, "{:?}", r.data_type);
+                }
+                r.subscription_id
+            };
+            for (id, data_type) in every_type().enumerate() {
+                let add = EventAdd {
+                    data_type,
+                    data_count: 0,
+                    server_id,
+                    subscription_id: id as u32,
+                    mask: MonitorMask::default(),
+                };
+                assert_eq!(check_update(receive(Some(add.into())).await), id as u32);
+            }
+            pv.lock().unwrap().store(&value).unwrap();
+            let mut updated = Vec::new();
+            for _ in every_type() {
+                updated.push(check_update(receive(None).await));
+            }
+            updated.sort();
+            assert_eq!(updated, (0..35).collect::<Vec<_>>());
+
+            let answer = receive(Some(Message::Echo)).await;
+            assert!(matches!(answer, ClientMessage::Echo), "{answer:?}");
+        }
     }
 }
