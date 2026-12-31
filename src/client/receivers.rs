@@ -8,13 +8,18 @@ use crate::{
     dbr::{Dbr, DbrValue},
 };
 
-/// Custom error type for `MyReceiver::recv`
+/// Why [`Subscription::recv`] or [`Subscription::blocking_recv`] failed
 #[derive(Debug, Error)]
 pub enum SubscriberRecvError {
+    /// There will not be any more values, because the client has closed
     #[error("Channel closed")]
     Closed,
+    /// This many values were lost, because they arrived faster than they were received
+    ///
+    /// Receiving again continues with the oldest value that is still available.
     #[error("Receiver lagged by {0} messages")]
     Lagged(u64),
+    /// The value cannot be converted to the type of the subscription. Contains the value
     #[error("Could not convert Dbr to type")]
     NoConvert(Box<Dbr>),
 }
@@ -28,15 +33,21 @@ impl From<broadcast::error::RecvError> for SubscriberRecvError {
     }
 }
 
-/// Custom error type for `MyReceiver::try_recv`
+/// Why [`Subscription::try_recv`] failed, or had nothing to return
 #[derive(Debug, Error)]
 pub enum SubscriberTryRecvError {
+    /// Nothing has arrived since the last value
     #[error("No messages outstanding")]
     Empty,
+    /// There will not be any more values, because the client has closed
     #[error("Channel closed")]
     Closed,
+    /// This many values were lost, because they arrived faster than they were received
+    ///
+    /// Receiving again continues with the oldest value that is still available.
     #[error("Receiver lagged by {0} messages")]
     Lagged(u64),
+    /// The value cannot be converted to the type of the subscription. Contains the value
     #[error("Could not convert Dbr to type")]
     NoConvert(Box<Dbr>),
 }
@@ -68,6 +79,7 @@ impl<T> Subscription<T>
 where
     T: for<'a> TryFrom<&'a DbrValue>,
 {
+    /// Wrap a receiver that did not come from a client, so always counts as connected
     pub fn new(inner: broadcast::Receiver<Dbr>) -> Self {
         Self::with_connection(None, inner, ConnectionWatcher::always_connected())
     }
@@ -184,10 +196,13 @@ where
     _phantom: PhantomData<T>,
 }
 
+/// Why a [`Watcher`] could not return its value
 #[derive(Error, Debug)]
 pub enum WatcherError {
+    /// The value cannot be converted to the type of the watcher. Contains the value
     #[error("Could not convert Dbr to type")]
     NoConvert(Box<Dbr>),
+    /// No value has arrived yet
     #[error("The channel is uninitialised: Has not received it's initial value yet")]
     Uninitialised,
 }
@@ -196,6 +211,7 @@ impl<T> Watcher<T>
 where
     T: Clone + for<'a> TryFrom<&'a DbrValue>,
 {
+    /// Wrap a receiver that did not come from a client, so always counts as connected
     pub fn new(inner: watch::Receiver<Option<Dbr>>) -> Self {
         Self::with_connection(inner, ConnectionWatcher::always_connected())
     }

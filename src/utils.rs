@@ -1,3 +1,5 @@
+//! Settings from the EPICS environment variables
+
 use num::{FromPrimitive, traits::WrappingAdd};
 use pnet::datalink;
 use socket2::{Domain, Protocol, Type};
@@ -99,6 +101,7 @@ pub fn get_target_broadcast_ips(default_search_port: u16) -> Vec<SocketAddr> {
     ips
 }
 
+/// Get how many seconds to wait for a server to answer, from `EPICS_CA_CONN_TMO` or 30
 pub fn get_default_connection_timeout() -> f32 {
     env::var("EPICS_CA_CONN_TMO")
         .ok()
@@ -107,6 +110,7 @@ pub fn get_default_connection_timeout() -> f32 {
         .max(0.1f32)
 }
 
+/// Get the seconds between beacons, from `EPICS_CA_BEACON_PERIOD` or 15
 pub fn get_default_beacon_period() -> f32 {
     env::var("EPICS_CA_BEACON_PERIOD")
         .ok()
@@ -115,6 +119,9 @@ pub fn get_default_beacon_period() -> f32 {
         .max(0.1f32)
 }
 
+/// Get the most seconds between searches, from `EPICS_CA_MAX_SEARCH_PERIOD` or 300
+///
+/// The client does not use this yet.
 pub fn get_default_max_search_interval() -> f32 {
     env::var("EPICS_CA_MAX_SEARCH_PERIOD")
         .ok()
@@ -156,6 +163,7 @@ where
 
 /// Test utilities
 #[cfg(test)]
+#[allow(missing_docs)]
 pub mod test {
     use core::panic;
     use std::{

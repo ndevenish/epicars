@@ -1819,16 +1819,24 @@ impl ClientInternal {
     }
 }
 
+/// Why a [`Client::get`] failed
 #[derive(thiserror::Error, Debug, Clone)]
 pub enum GetError {
+    /// The client has stopped, or lost the connection before it could ask
     #[error("The internal client has closed")]
     Closed,
+    /// The value cannot be converted to the type that was asked for
     #[error("Could not convert data type to requested")]
     NoConvert,
+    /// No server answered a search for this PV
     #[error("Could not find a source IOC for this PV name")]
     CouldNotFindIOC,
+    /// The server did not answer within the connection timeout
     #[error("The server did not answer in time")]
     TimedOut,
+    /// Anything else, such as failing to connect, or the server refusing
+    ///
+    /// The details are only logged.
     #[error("Internal client error")]
     InternalClientError,
 }
@@ -1838,17 +1846,29 @@ impl From<CouldNotFindError> for GetError {
     }
 }
 
+/// Why a [`Client::put`] failed
 #[derive(thiserror::Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum PutError {
+    /// The client has stopped, or lost the connection before it could ask
     #[error("The internal client has closed")]
     Closed,
+    /// No server answered a search for this PV
     #[error("Could not find a source IOC for this PV name")]
     CouldNotFindIOC,
+    /// The server did not open a channel to the PV within the connection timeout
+    ///
+    /// Once the write has been sent, there is no limit.
     #[error("The server did not answer in time")]
     TimedOut,
+    /// Anything else, such as failing to connect, or the server refusing the write
+    ///
+    /// The details are only logged.
     #[error("Internal client error")]
     InternalClientError,
+    /// A string in the value is longer than 39 bytes
+    ///
+    /// Text written to a `Char` PV can be longer, as it is sent as an array, see [`PutValue`].
     #[error("The string is too long to write: the limit is 39 bytes")]
     StringTooLong,
 }

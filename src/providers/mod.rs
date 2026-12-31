@@ -195,6 +195,8 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
     ///
     /// The value is whatever type the client chose to send, which can be different to the
     /// type of the PV. In particular, `caput` sends a string.
+    ///
+    /// If this returns an error then the client is only told that the write failed, and not why.
     #[allow(unused_variables)]
     fn write_value(&mut self, pv_name: &str, value: Dbr) -> Result<(), ErrorCondition> {
         Err(ErrorCondition::NoWtAccess)

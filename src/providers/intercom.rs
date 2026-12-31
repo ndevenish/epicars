@@ -1,3 +1,5 @@
+//! Sharing values with the application, using an [`Intercom`] for each PV
+
 use std::{
     collections::HashMap,
     marker::PhantomData,
@@ -20,6 +22,9 @@ use crate::{
     providers::SubscriberId,
 };
 
+/// Construct a PV by setting up multiple aspects before adding it
+///
+/// Get one from [`IntercomProvider::build_pv`].
 pub struct PVBuilder<'a, T>
 where
     T: TryFrom<DbrValue> + Clone,
@@ -39,6 +44,7 @@ where
     T: TryFrom<DbrValue> + for<'b> TryFrom<&'b DbrValue> + Clone + DefaultEpicsClass,
     DbrValue: From<T>,
 {
+    /// Start from the default settings. This is the same as [`IntercomProvider::build_pv`]
     pub fn new(provider: &'a mut IntercomProvider, name: &str, initial_value: T) -> Self {
         PVBuilder::<T> {
             name: name.to_string(),
@@ -50,11 +56,14 @@ where
             provider,
         }
     }
+    /// Whether to stop clients from writing to this PV. The application always can
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
     }
-    /// Set the EPICS class name
+    /// Set the EPICS class name, which is the type of record that clients are told this is
+    ///
+    /// The default depends on the type of the value, such as `ao` for an [`f64`].
     pub fn class_name(mut self, name: &str) -> Self {
         self.class_name = Some(name.to_string());
         self
@@ -67,6 +76,10 @@ where
         self.automatic_rbv = auto_rb;
         self
     }
+    /// Send at least this many items to clients, by padding shorter values
+    ///
+    /// Clients can take the length when they connect as the most that there will ever be, so use
+    /// this for arrays and strings that can grow. Storing something longer increases it.
     pub fn minimum_length(mut self, length: usize) -> Self {
         self.minimum_length = Some(length);
         self
@@ -210,7 +223,10 @@ impl Default for PV {
     }
 }
 
-/// Typed interface to reading single values to/from a PV
+/// Typed interface to reading and writing the value of a PV
+///
+/// Get one from [`IntercomProvider::add_pv`] or [`IntercomProvider::build_pv`]. Clones share
+/// the same PV. None of this is async, so it can be used from any thread.
 #[derive(Clone, Debug)]
 pub struct Intercom<T>
 where
@@ -241,6 +257,7 @@ where
         }
     }
 
+    /// Get the current value
     pub fn load(&self) -> T {
         let value = self.pv.lock().unwrap().load();
         match value.try_into() {
@@ -249,6 +266,7 @@ where
         }
     }
 
+    /// Set the value, and send it to everything that is subscribed
     pub fn store(&self, value: T) {
         self.pv
             .lock()
@@ -257,12 +275,16 @@ where
             .expect("Provider logic should ensure this never fails");
     }
 
+    /// Receive every value from now on, whether from a client or the application
+    ///
+    /// If you fall more than 256 values behind then the oldest are lost.
     pub fn subscribe(&self) -> ConverterReceiver<T> {
         ConverterReceiver {
             receiver: self.pv.lock().unwrap().sender.subscribe(),
             _phantom: PhantomData,
         }
     }
+    /// Follow the latest value, whether from a client or the application
     pub fn watch(&self) -> Watcher<T> {
         Watcher::new(self.pv.lock().unwrap().watcher.subscribe())
     }
@@ -279,6 +301,7 @@ where
     _phantom: PhantomData<T>,
 }
 
+/// Why [`ConverterReceiver::recv`] failed
 pub enum ConverterRecvError {
     /// There are no more active senders implying no further messages will ever
     /// be sent.
@@ -289,8 +312,10 @@ pub enum ConverterRecvError {
     ///
     /// Includes the number of skipped messages.
     Lagged(u64),
+    /// The value cannot be converted to the type of the receiver
     ConversionError,
 }
+/// Why [`ConverterReceiver::try_recv`] failed, or had nothing to return
 pub enum ConverterTryRecvError {
     /// The channel is currently empty. There are still active Sender
     /// handles, so data may yet become available.
@@ -304,6 +329,7 @@ pub enum ConverterTryRecvError {
     ///
     /// Includes the number of skipped messages.
     Lagged(u64),
+    /// The value cannot be converted to the type of the receiver
     ConversionError,
 }
 impl From<broadcast::error::RecvError> for ConverterRecvError {
@@ -328,6 +354,7 @@ where
     T: TryFrom<DbrValue>,
     DbrValue: From<T>,
 {
+    /// Wait for the next value
     pub async fn recv(&mut self) -> Result<T, ConverterRecvError> {
         self.receiver
             .recv()
@@ -339,6 +366,7 @@ where
                     .map_err(|_| ConverterRecvError::ConversionError)
             })
     }
+    /// Get the next value, if there is already one waiting
     pub fn try_recv(&mut self) -> Result<T, ConverterTryRecvError> {
         self.receiver
             .try_recv()
@@ -349,34 +377,69 @@ where
                     .map_err(|_| ConverterTryRecvError::ConversionError)
             })
     }
+    /// Create another receiver, for values arriving from now on
     pub fn resubscribe(&self) -> Self {
         Self {
             receiver: self.receiver.resubscribe(),
             _phantom: PhantomData,
         }
     }
+    /// Get how many values are waiting
     pub fn len(&self) -> usize {
         self.receiver.len()
     }
+    /// Are there no values waiting?
     pub fn is_empty(&self) -> bool {
         self.receiver.is_empty()
     }
+    /// Has the PV gone, so that there will not be any more values?
     pub fn is_closed(&self) -> bool {
         self.receiver.is_closed()
     }
 }
 
+/// There is already a PV with this name, or with the name of its `_RBV`
 #[derive(Debug)]
 pub struct PVAlreadyExists;
 
+/// Serve values that are held in memory, and shared with the application
+///
+/// Adding a PV returns an [`Intercom`], which reads and writes its value:
+///
+/// ```
+/// use epicars::providers::IntercomProvider;
+///
+/// let mut provider = IntercomProvider::new();
+/// let temperature = provider.add_pv("TEMPERATURE", 20.5).unwrap();
+/// let name = provider
+///     .build_pv("NAME", "sample 1".to_string())
+///     .minimum_length(100)
+///     .read_only(true)
+///     .build()
+///     .unwrap();
+///
+/// temperature.store(21.0);
+/// assert_eq!(temperature.load(), 21.0);
+/// name.store("sample 2".to_string());
+/// ```
+///
+/// A [`String`] is sent as a `Char` array, so can be any length, but some clients will show it as
+/// numbers unless told otherwise, such as with `caget -S`. Use a `Vec<String>` for CA strings,
+/// which are limited to 39 bytes each.
+///
+/// Clones share the same PVs, and PVs can be added while a server is running.
 #[derive(Clone, Default)]
 pub struct IntercomProvider {
     pvs: Arc<Mutex<HashMap<String, PVEntry>>>,
-    /// A Prefix that is inserted in front of any PV name
+    /// A prefix that is inserted in front of any PV name
+    ///
+    /// Clients use names with this, but [`IntercomProvider::add_pv`] and
+    /// [`IntercomProvider::build_pv`] take names without it. Set this before starting the server.
     pub prefix: String,
 }
 
 impl IntercomProvider {
+    /// Create a provider without any PVs or prefix
     pub fn new() -> IntercomProvider {
         IntercomProvider {
             pvs: Arc::new(Mutex::new(HashMap::new())),
@@ -417,7 +480,9 @@ impl IntercomProvider {
         Ok(Intercom::<T>::new(pv))
     }
 
-    /// Add a PV with default configuration
+    /// Add a PV with default configuration, that clients can both read and write
+    ///
+    /// The type of the initial value sets the type of the PV.
     pub fn add_pv<T>(
         &mut self,
         name: &str,
