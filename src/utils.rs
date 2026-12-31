@@ -278,12 +278,6 @@ pub mod test {
         D: Encoder<Message>,
         <D as Encoder<Message>>::Error: std::error::Error + Send + Sync + 'static,
     {
-        /// Send less than a complete message to exercise incremental reads.
-        pub async fn write_fragment(&mut self, bytes: &[u8]) {
-            use tokio::io::AsyncWriteExt;
-            self.write.get_mut().write_all(bytes).await.unwrap();
-        }
-
         pub async fn send_messages<I>(&mut self, messages: I) -> anyhow::Result<()>
         where
             I: IntoIterator<Item = Message>,
