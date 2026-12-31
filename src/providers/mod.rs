@@ -38,7 +38,127 @@ impl Default for SubscriberId {
     }
 }
 
-/// Provides PV values for a CAServer
+/// Provides PV values for a [`Server`](crate::Server)
+///
+/// Use the [`IntercomProvider`] unless you need something that it cannot do, such as values
+/// that are worked out when they are read.
+///
+/// The provider is cloned for each client that connects, so clones must share their state.
+/// Methods are called from async tasks, so must not block for long.
+///
+/// ## Example
+///
+/// Here is an example of a provider with a single PV, that clients can read, write and
+/// subscribe to:
+///
+/// ```
+/// use std::{collections::HashMap, sync::{Arc, Mutex}};
+///
+/// use epicars::{
+///     Provider,
+///     dbr::{Dbr, DbrBasicType, DbrType, DbrValue},
+///     providers::{Access, ErrorCondition, MonitorMask, SubscriberId},
+/// };
+/// use tokio::sync::{broadcast, mpsc::{self, error::TrySendError}};
+///
+/// #[derive(Clone)]
+/// struct Setpoint {
+///     value: Arc<Mutex<f64>>,
+///     updates: broadcast::Sender<Dbr>,
+///     triggers: Arc<Mutex<HashMap<SubscriberId, mpsc::Sender<String>>>>,
+/// }
+///
+/// impl Default for Setpoint {
+///     fn default() -> Self {
+///         Setpoint {
+///             value: Default::default(),
+///             updates: broadcast::Sender::new(16),
+///             triggers: Default::default(),
+///         }
+///     }
+/// }
+///
+/// impl Provider for Setpoint {
+///     fn provides(&self, pv_name: &str) -> bool {
+///         pv_name == "SETPOINT"
+///     }
+///
+///     fn read_value(&self, pv_name: &str, _: Option<DbrType>) -> Result<Dbr, ErrorCondition> {
+///         if !self.provides(pv_name) {
+///             return Err(ErrorCondition::UnavailInServ);
+///         }
+///         Ok(Dbr::Basic((*self.value.lock().unwrap()).into()))
+///     }
+///
+///     fn get_access_right(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Access {
+///         Access::ReadWrite
+///     }
+///
+///     fn write_value(&mut self, _: &str, value: Dbr) -> Result<(), ErrorCondition> {
+///         // Clients can send any type, and caput sends a string
+///         let value = match value.take_value() {
+///             text @ DbrValue::String(_) => text
+///                 .parse_into(DbrBasicType::Double)
+///                 .map_err(|_| ErrorCondition::NoConvert)?,
+///             number => number,
+///         };
+///         let value = f64::try_from(&value).map_err(|_| ErrorCondition::NoConvert)?;
+///         *self.value.lock().unwrap() = value;
+///
+///         // Send the update first, and only then wake up the servers to read it
+///         let _ = self.updates.send(Dbr::Basic(value.into()));
+///         self.triggers.lock().unwrap().retain(|_, trigger| {
+///             // Forget any clients that have disconnected
+///             !matches!(
+///                 trigger.try_send("SETPOINT".to_string()),
+///                 Err(TrySendError::Closed(_))
+///             )
+///         });
+///         Ok(())
+///     }
+///
+///     fn monitor_value(
+///         &mut self,
+///         _pv_name: &str,
+///         _data_type: DbrType,
+///         _data_count: usize,
+///         _mask: MonitorMask,
+///         trigger: mpsc::Sender<String>,
+///     ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+///         let subscriber = SubscriberId::new();
+///         self.triggers.lock().unwrap().insert(subscriber, trigger);
+///         Ok((subscriber, self.updates.subscribe()))
+///     }
+///
+///     fn cancel_monitor_value(
+///         &mut self,
+///         _pv_name: &str,
+///         subscriber: SubscriberId,
+///         _data_type: DbrType,
+///         _data_count: usize,
+///     ) {
+///         self.triggers.lock().unwrap().remove(&subscriber);
+///     }
+/// }
+/// # #[tokio::main]
+/// # async fn main() {
+/// #     // Not `ServerBuilder`, which would use the real ports
+/// #     let provider = Setpoint::default();
+/// #     let (client, _server) = epicars::utils::connected_client_server(provider).await;
+/// #     let test = async {
+/// #         let mut updates = client.subscribe::<f64>("SETPOINT");
+/// #         assert_eq!(updates.recv().await.unwrap(), 0.0);
+/// #         client.put("SETPOINT", 1.5).await.unwrap();
+/// #         assert_eq!(updates.recv().await.unwrap(), 1.5);
+/// #         client.put("SETPOINT", "2.5").await.unwrap();
+/// #         assert_eq!(updates.recv().await.unwrap(), 2.5);
+/// #         assert_eq!(client.get::<f64>("SETPOINT").await.unwrap(), 2.5);
+/// #     };
+/// #     tokio::time::timeout(std::time::Duration::from_secs(10), test).await.unwrap();
+/// # }
+/// ```
+///
+/// To serve this, give it to [`ServerBuilder::new`](crate::ServerBuilder::new).
 pub trait Provider: Sync + Send + Clone + Default + 'static {
     /// Does this provider control the given PV name?
     fn provides(&self, pv_name: &str) -> bool;
@@ -52,12 +172,18 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
     ///
     /// The record that you return with no requested_type is used for
     /// the native type and data count that is reported to new subscribers.
+    ///
+    /// Once this has succeeded for a PV, it must keep doing so. Currently, returning an error
+    /// for a client that is already using the PV will disconnect that client.
     fn read_value(
         &self,
         pv_name: &str,
         requested_type: Option<DbrType>,
     ) -> Result<Dbr, ErrorCondition>;
 
+    /// What a client is allowed to do with a PV, which is only to read it by default
+    ///
+    /// The names are what the client says that they are, so do not rely on them for security.
     #[allow(unused_variables)]
     fn get_access_right(
         &self,
@@ -70,8 +196,8 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
 
     /// Write a value sent by a client to a PV
     ///
-    /// There is no type information - data sent from caput appears to
-    /// always be as a string?
+    /// The value is whatever type the client chose to send, which can be different to the
+    /// type of the PV. In particular, `caput` sends a string.
     #[allow(unused_variables)]
     fn write_value(&mut self, pv_name: &str, value: Dbr) -> Result<(), ErrorCondition> {
         Err(ErrorCondition::NoWtAccess)
@@ -100,6 +226,10 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
     }
 
     /// Tear down a subscription previously returned by [`Provider::monitor_value`].
+    ///
+    /// Currently, this is only called if the client asks to unsubscribe, and not if it closes
+    /// the channel or disconnects. Once it has disconnected, sending to its `trigger` returns
+    /// an error, so forget the subscription then.
     #[allow(unused_variables)]
     fn cancel_monitor_value(
         &mut self,

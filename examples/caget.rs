@@ -1,3 +1,4 @@
+//! Read the value of each PV once, like `caget` from epics-base
 use clap::Parser;
 use epicars::{client::Client, dbr::DbrValue};
 

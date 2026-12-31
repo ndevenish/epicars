@@ -1904,6 +1904,53 @@ enum ClientInternalRequest {
     ServersChanged,
 }
 
+/// Read, write and subscribe to PVs on CA servers, by managing the searches and connections.
+///
+/// There is one connection to each server, shared by every PV that is on it. Methods take
+/// `&self`, so use an [`Arc`] to share a client between tasks. Everything stops when the
+/// client is dropped, so keep it for as long as you are using any subscriptions.
+///
+/// ## Choosing how to read
+///
+/// - [`Client::get`] reads the value once.
+/// - [`Client::subscribe`] receives every update, in order. If you fall more than 32 updates
+///   behind then the oldest are lost, and receiving returns [`SubscriberRecvError::Lagged`].
+/// - [`Client::watch`] holds the latest value, for when you do not need the ones in between.
+///
+/// ```no_run
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// use epicars::Client;
+///
+/// let client = Client::new().await?;
+/// let mut temperature = client.watch::<f64>("TEMPERATURE");
+/// // Wait for the first value
+/// temperature.changed().await?;
+/// println!("Temperature is {}", temperature.borrow()?);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// ## Losing the connection
+///
+/// Subscribing and watching never give up. If the PV cannot be found, or the connection is
+/// lost, then the client carries on searching and subscribes again once it can. After that
+/// the current value arrives as an update, but any changes in between are not seen.
+///
+/// Until then, a [`Watcher`] still has the last value, and a [`Subscription`] receives nothing.
+/// Neither returns an error, so use [`Watcher::connection`] or [`Subscription::connection`]
+/// to find out whether the value is still being kept up to date.
+///
+/// Reading and writing are not tried again: they return an error if the connection is lost.
+///
+/// ## Time limits
+///
+/// - Reading or writing fails with `CouldNotFindIOC` if no server answers a search for the PV
+///   within a second.
+/// - Connecting to a server, and then waiting for it to answer, are each limited to
+///   `EPICS_CA_CONN_TMO`, or 30 seconds.
+/// - There is no limit for a write to complete once it has been sent, see [`Client::put`].
+///
+/// [`SubscriberRecvError::Lagged`]: crate::client::SubscriberRecvError::Lagged
 pub struct Client {
     /// The central cancellation token, to completely shut down the client
     cancellation: CancellationToken,
@@ -1966,9 +2013,14 @@ impl Default for ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Start from the default settings
     pub fn new() -> Self {
         Self::default()
     }
+    /// The port to search on, instead of `EPICS_CA_SERVER_PORT` or 5064
+    ///
+    /// This does not work yet, and has no effect. Set `EPICS_CA_SERVER_PORT`, or give the
+    /// port with each address to [`ClientBuilder::broadcast_to`].
     pub fn search_port(mut self, port: u16) -> Self {
         self.search_port = port;
         self
@@ -1994,6 +2046,7 @@ impl ClientBuilder {
         self.connection_timeout = timeout;
         self
     }
+    /// Start the client
     pub async fn start(self) -> Result<Client, io::Error> {
         Client::start(self).await
     }
@@ -2007,6 +2060,10 @@ impl Client {
     pub async fn new() -> Result<Client, io::Error> {
         ClientBuilder::new().start().await
     }
+    /// Start a client that searches specific addresses, or the default ones if `None`
+    ///
+    /// The `search_port` has no effect yet, see [`ClientBuilder::search_port`]. Use
+    /// [`ClientBuilder`] to change any other settings.
     pub async fn new_with(
         search_port: u16,
         broadcast_addresses: Option<Vec<SocketAddr>>,
@@ -2068,8 +2125,9 @@ impl Client {
 
     /// Read a PV directly from name into a specific data type
     ///
-    /// Fails with [`GetError::TimedOut`] if the server does not answer within the
-    /// connection timeout, which is `EPICS_CA_CONN_TMO` or 30 seconds.
+    /// Fails with [`GetError::CouldNotFindIOC`] if no server has this PV, and with
+    /// [`GetError::TimedOut`] if the server does not answer within the connection
+    /// timeout, which is `EPICS_CA_CONN_TMO` or 30 seconds.
     pub async fn get<T>(&self, name: &str) -> Result<T, GetError>
     where
         T: TryFrom<DbrValue>,

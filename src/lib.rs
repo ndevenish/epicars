@@ -27,39 +27,39 @@
 //!     as a natively mapped data type. The access objects can be cloned and passed
 //!     across thread boundaries, and retain access to the same data (internally stored
 //!     in an `Arc<Mutex<dbr::DbrValue>>`).
+//! - A [Client] that finds, reads, writes and subscribes to PVs on other CA servers.
+//!
+//! Alarms, units, precision and limits cannot be set on a PV yet: every PV reports that it
+//! has no alarm, and clients that ask for the others get defaults.
 //!
 //! ## Example Client
 //!
-//! Here is an example of reading a single PV once, and subscribing to a different one:
+//! Here is an example of reading, writing and subscribing to a single PV via the [Client].
+//! You can run this at the same time as the server example below, from anywhere inside the
+//! same broadcast network. Note that it writes to the PV:
 //!
 //! ```no_run
-//! use epicars::{Client, dbr::{DbrCategory}};
-//! # use epicars::{ServerBuilder, providers::IntercomProvider};
-//! #
+//! use epicars::Client;
+//!
 //! #[tokio::main]
 //! async fn main() {
-//! #   let mut provider = IntercomProvider::new();
-//! #   provider.add_pv("NUMERIC_VALUE", 42i32).unwrap();
-//! #   let _server = ServerBuilder::new(provider).start().await.unwrap();
-//! #
-//!     let mut client = Client::new().await.unwrap();
+//!     let client = Client::new().await.unwrap();
 //!
-//!     // Read once-off, directly
-//!     let number : i32 = client.get("NUMERIC_VALUE").await.unwrap();
-//!     println!("Read NUMERIC_VALUE: {number}");
+//!     // Read and write once
+//!     let value: i32 = client.get("NUMERIC_VALUE").await.unwrap();
+//!     println!("Value was: {value}");
+//!     client.put("NUMERIC_VALUE", 100).await.unwrap();
 //!
-//!     // Or get a subscriber to receieve all updates
-//!     let mut reader = client.subscribe::<i32>("NUMERIC_VALUE");
-//!
-//!     while let Ok(value) = reader.recv().await {
-//!         println!("Got update: {:?}", value);
-//! #       break;
+//!     // Receive the current value, and then every update
+//!     let mut updates = client.subscribe::<i32>("NUMERIC_VALUE");
+//!     while let Ok(value) = updates.recv().await {
+//!         println!("Value is now: {value}");
 //!     }
 //! }
 //! ```
 //!
-//! Subscriptions reconnect by themselves. To find out whether the value that you have is
-//! still being kept up to date, see [`client::ConnectionWatcher`].
+//! Subscriptions reconnect by themselves. See [Client] for how to choose between reading,
+//! subscribing and watching, and for what happens when a connection is lost.
 //!
 //! ## Example Server
 //!
@@ -67,19 +67,19 @@
 //! [providers::IntercomProvider]. You can run this and then `caget NUMERIC_VALUE` or
 //! `caput NUMERIC_VALUE <new_value>` from anywhere inside the same broadcast network:
 //!
-//! ```
-//! # use std::time::Duration;
+//! ```no_run
+//! use std::time::Duration;
+//!
 //! use epicars::{ServerBuilder, providers::IntercomProvider};
 //!
 //! #[tokio::main]
 //! async fn main() {
 //!     let mut provider = IntercomProvider::new();
-//!     let mut value = provider.add_pv("NUMERIC_VALUE", 42i32).unwrap();
-//!     let _server = ServerBuilder::new(provider).start();
+//!     let value = provider.add_pv("NUMERIC_VALUE", 42i32).unwrap();
+//!     let _server = ServerBuilder::new(provider).start().await.unwrap();
 //!     loop {
 //!         value.store(value.load() + 1);
 //!         println!("Value is now: {}", value.load());
-//! #       break
 //!         tokio::time::sleep(Duration::from_secs(3)).await;
 //!     }
 //! }
@@ -97,6 +97,11 @@ pub use crate::client::{Client, ClientBuilder};
 pub mod dbr;
 
 mod messages;
+
+/// Compiles the examples in the README, as part of `cargo test`
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
 
 pub use crate::providers::Provider;
 
