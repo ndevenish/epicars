@@ -19,6 +19,8 @@
 //! usually be *derived* from a value ([`Value::derive_field`]) but that is a
 //! convenience, not the relationship between the types.
 //!
+//! A [`Snapshot`] is a [`Value`] with its metadata, from [`meta`].
+//!
 //! ```
 //! use epicars::value::{Structure, Value};
 //!
@@ -38,6 +40,9 @@
 #[cfg(feature = "ca")]
 pub mod ca;
 pub mod meta;
+mod snapshot;
+
+pub use snapshot::Snapshot;
 
 /// The twelve primitive types a [`Scalar`] or [`ScalarArray`] can hold.
 ///

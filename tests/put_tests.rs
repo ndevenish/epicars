@@ -12,7 +12,7 @@ use epicars::{
     dbr::{Dbr, DbrType, DbrValue},
     providers::{Access, ErrorCondition, IntercomProvider, MonitorMask, SubscriberId},
     utils::connected_client_server,
-    value::{Value, meta::Meta},
+    value::Snapshot,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -44,7 +44,7 @@ impl Provider for Recorder {
         data_count: usize,
         mask: MonitorMask,
         trigger: mpsc::Sender<String>,
-    ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
+    ) -> Result<(SubscriberId, broadcast::Receiver<Snapshot>), ErrorCondition> {
         self.inner
             .monitor_value(pv_name, data_type, data_count, mask, trigger)
     }

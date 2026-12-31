@@ -21,7 +21,7 @@ use crate::{
     messages::{self, ErrorCondition, MonitorMask},
     providers::SubscriberId,
     value::{
-        Value,
+        Snapshot, Value,
         meta::{Meta, TimeStamp},
     },
 };
@@ -133,7 +133,7 @@ struct PV {
     /// The last time this value was written
     timestamp: SystemTime,
     /// Channel to send updates to any interested listeners
-    sender: broadcast::Sender<(Value, Meta)>,
+    sender: broadcast::Sender<Snapshot>,
     /// Watch channel to send updates to listeners.
     ///
     /// This doesn't need to be Option<Dbr>, because we will always have
@@ -173,9 +173,9 @@ impl PV {
     }
 
     /// Load the value and its metadata, to send to subscribers of any protocol
-    pub fn load_neutral(&self) -> (Value, Meta) {
-        (
-            self.load_padded().into(),
+    pub fn load_snapshot(&self) -> Snapshot {
+        Snapshot::new(
+            self.load_padded(),
             Meta::timestamped(TimeStamp::from(self.timestamp)),
         )
     }
@@ -237,7 +237,7 @@ impl PV {
         self.value = value.into();
         self.timestamp = SystemTime::now();
         // Now send off the new value to any listeners
-        let _ = self.sender.send(self.load_neutral());
+        let _ = self.sender.send(self.load_snapshot());
         self.watcher.send_replace(Some(self.load_for_ca(None)));
         // Send the "please look at" triggers, filtering out any that are dead
         self.triggers = self
@@ -344,7 +344,7 @@ where
     T: TryFrom<DbrValue>,
     DbrValue: From<T>,
 {
-    receiver: broadcast::Receiver<(Value, Meta)>,
+    receiver: broadcast::Receiver<Snapshot>,
     _phantom: PhantomData<T>,
 }
 
@@ -412,8 +412,8 @@ where
             .recv()
             .await
             .map_err(|e| e.into())
-            .and_then(|(value, _)| {
-                convert_update(&value).ok_or(ConverterRecvError::ConversionError)
+            .and_then(|snapshot| {
+                convert_update(&snapshot.value).ok_or(ConverterRecvError::ConversionError)
             })
     }
     /// Get the next value, if there is already one waiting
@@ -421,8 +421,8 @@ where
         self.receiver
             .try_recv()
             .map_err(|e| e.into())
-            .and_then(|(value, _)| {
-                convert_update(&value).ok_or(ConverterTryRecvError::ConversionError)
+            .and_then(|snapshot| {
+                convert_update(&snapshot.value).ok_or(ConverterTryRecvError::ConversionError)
             })
     }
     /// Create another receiver, for values arriving from now on
@@ -639,7 +639,7 @@ impl Provider for IntercomProvider {
         _data_count: usize,
         _mask: MonitorMask,
         trigger: mpsc::Sender<String>,
-    ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
+    ) -> Result<(SubscriberId, broadcast::Receiver<Snapshot>), ErrorCondition> {
         let mut pvmap = self.pvs.lock().unwrap();
         let mut pv = pvmap
             .get_mut(self.normalize_pv_name(pv_name))
@@ -687,10 +687,7 @@ mod tests {
             intercom::{Intercom, PV, value_as_dbr},
         },
         utils::test::{bare_test_client, test_server},
-        value::{
-            Value,
-            meta::{Alarm, Meta},
-        },
+        value::{Snapshot, Value, meta::Alarm},
     };
 
     #[test]
@@ -717,7 +714,7 @@ mod tests {
     ) -> (
         SubscriberId,
         mpsc::Receiver<String>,
-        tokio::sync::broadcast::Receiver<(Value, Meta)>,
+        tokio::sync::broadcast::Receiver<Snapshot>,
     ) {
         let (trigger, triggers) = mpsc::channel(trigger_depth);
         let (subscriber, updates) = provider
@@ -793,7 +790,7 @@ mod tests {
         // Nothing was lost: all three values are queued for the subscriber
         assert_eq!(updates.len(), 3);
         for expected in [1i32, 2, 3] {
-            let (value, _) = updates.try_recv().unwrap();
+            let value = updates.try_recv().unwrap().value;
             assert_eq!(value, Value::from(vec![expected]));
         }
     }
@@ -901,7 +898,7 @@ mod tests {
         let (_subscriber, _triggers, mut updates) = monitor(&mut provider, "ARRAY", 4);
 
         array.store(vec![7i32, 8]);
-        let (value, meta) = updates.try_recv().unwrap();
+        let Snapshot { value, meta } = updates.try_recv().unwrap();
         assert_eq!(
             value,
             Value::from(vec![7i32, 8, 0, 0]),

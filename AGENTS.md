@@ -38,7 +38,8 @@ To try things by hand, there are `caget`, `camonitor` and `simple-intercom` in `
   and from Rust types, are here.
 - `value/` has the types that do not depend on the protocol. `Value` is the data, `Field` describes its
   type, and `Meta` has the alarm, timestamp, display and control limits. `value/ca.rs` converts them
-  to and from `DbrValue` and `Dbr`. PVs store a `Value`, and subscribers receive `(Value, Meta)`.
+  to and from `DbrValue` and `Dbr`. PVs store a `Value`, and subscribers receive a `Snapshot`, which is
+  a `Value` with its `Meta`.
 - `pva/` is the start of the PVA wire format, behind the `pva` feature. It is private, and nothing
   uses it yet.
 - `server.rs` answers UDP searches, sends beacons, and runs one `Circuit` task per TCP connection.

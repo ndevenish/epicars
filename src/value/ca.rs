@@ -31,15 +31,15 @@
 //! ## `Dbr` as a projection
 //!
 //! [`Dbr`] keeps its variants, but gains a pair of adapters -
-//! [`Dbr::to_value_and_meta`] and [`Dbr::from_value_and_meta`] - that make the whole
-//! category enum a *projection* of `(Value, Meta)`. Keeping the variants is deliberate:
+//! [`Dbr::to_snapshot`] and [`Dbr::from_snapshot`] - that make the whole
+//! category enum a *projection* of a [`Snapshot`]. Keeping the variants is deliberate:
 //! decomposing the category into composable optional fields would change the CA wire
 //! path, and cannot be behaviour-neutral. That is Phase 3's job, once pvAccess has shown
 //! what the metadata actually needs to do.
 
 use crate::dbr::{Dbr, DbrBasicType, DbrCategory, DbrControl, DbrGraphics, DbrValue, Status};
 use crate::value::meta::{Alarm, AlarmSeverity, Control, Display, Meta, TimeStamp};
-use crate::value::{Scalar, ScalarArray, ScalarType, Value};
+use crate::value::{Scalar, ScalarArray, ScalarType, Snapshot, Value};
 
 /// Why a [`Value`] could not be expressed as a [`DbrValue`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -215,7 +215,7 @@ impl From<&Alarm> for Status {
 }
 
 impl Dbr {
-    /// Split a DBR into the neutral value and metadata it is carrying.
+    /// Get the neutral value and metadata that a DBR is carrying.
     ///
     /// Total: every category has a neutral form. The alarm and warning limits of
     /// `Graphics` and `Control`, and the choices of an enum, are lost, because [`Meta`] has
@@ -224,7 +224,7 @@ impl Dbr {
     /// [`Dbr::ClassName`] is a CA-only RPC riding the value channel rather than a value,
     /// so it produces a bare string with no metadata. Plan item 3.4 replaces it with an
     /// explicit `record_type()` on the provider trait.
-    pub fn to_value_and_meta(&self) -> (Value, Meta) {
+    pub fn to_snapshot(&self) -> Snapshot {
         let value = Value::from(self.value());
         let meta = match self {
             Dbr::Basic(_) | Dbr::ClassName(_) => Meta::new(),
@@ -253,23 +253,23 @@ impl Dbr {
                 ..Meta::new()
             },
         };
-        (value, meta)
+        Snapshot::new(value, meta)
     }
 
-    /// Project a neutral value and metadata onto a DBR of the requested category.
+    /// Project a snapshot onto a DBR of the requested category.
     ///
     /// Partial, because the neutral model is wider than CA: the value may be
     /// unrepresentable, per [`DbrValue::try_from`].
     ///
-    /// Metadata the category needs but `meta` does not carry is filled in with the same
+    /// Metadata the category needs but the snapshot does not carry is filled in with the same
     /// defaults [`Dbr::convert_to`] uses: no alarm, the current time, no units, and limits
     /// of the full range of the type.
-    pub fn from_value_and_meta(
+    pub fn from_snapshot(
         category: DbrCategory,
-        value: &Value,
-        meta: &Meta,
+        snapshot: &Snapshot,
     ) -> Result<Dbr, DbrConversionError> {
-        let value = DbrValue::try_from(value)?;
+        let meta = &snapshot.meta;
+        let value = DbrValue::try_from(&snapshot.value)?;
         let status = meta.alarm.as_ref().map(Status::from).unwrap_or_default();
         let kind = value.get_type();
         let graphics = || {
@@ -486,9 +486,9 @@ mod tests {
     }
 
     /// `Dbr` as a projection: the three categories a provider actually produces survive
-    /// a round trip through `(Value, Meta)` unchanged.
+    /// a round trip through a `Snapshot` unchanged.
     #[test]
-    fn basic_status_and_time_round_trip_through_value_and_meta() {
+    fn basic_status_and_time_round_trip_through_a_snapshot() {
         let timestamp = UNIX_EPOCH + Duration::new(1_753_000_000, 250_000_123);
         let status = Status {
             status: 3,
@@ -515,9 +515,8 @@ mod tests {
         ];
 
         for original in originals {
-            let (value, meta) = original.to_value_and_meta();
-            let back =
-                Dbr::from_value_and_meta(original.data_type().category, &value, &meta).unwrap();
+            let snapshot = original.to_snapshot();
+            let back = Dbr::from_snapshot(original.data_type().category, &snapshot).unwrap();
 
             assert_eq!(back.value(), original.value(), "value changed");
             assert_eq!(back.data_type(), original.data_type(), "type changed");
@@ -539,17 +538,18 @@ mod tests {
     /// Which metadata each category carries, and which it does not.
     #[test]
     fn categories_project_onto_the_expected_meta_fields() {
-        let (_, basic) = Dbr::Basic(DbrValue::Long(vec![1])).to_value_and_meta();
+        let basic = Dbr::Basic(DbrValue::Long(vec![1])).to_snapshot().meta;
         assert!(basic.is_empty(), "Basic carries no metadata at all");
 
-        let (_, status) = Dbr::Status {
+        let status = Dbr::Status {
             status: Status {
                 status: 5,
                 severity: 1,
             },
             value: DbrValue::Long(vec![1]),
         }
-        .to_value_and_meta();
+        .to_snapshot()
+        .meta;
         assert_eq!(
             status.alarm,
             Some(Alarm {
@@ -561,12 +561,12 @@ mod tests {
         );
         assert!(status.timestamp.is_none());
 
-        let (value, time) = Dbr::Time {
+        let Snapshot { value, meta: time } = Dbr::Time {
             status: Status::default(),
             timestamp: UNIX_EPOCH + Duration::from_secs(631_152_000),
             value: DbrValue::Long(vec![1]),
         }
-        .to_value_and_meta();
+        .to_snapshot();
         assert_eq!(value, Value::from(vec![1i32]));
         assert_eq!(time.alarm, Some(Alarm::none()));
         // Stored epoch-neutrally, so it reads out differently per protocol
@@ -617,8 +617,9 @@ mod tests {
                 (control.limit_low, control.limit_high) = (20.0, 200.0);
             }
             let value = Value::from(&number);
+            let snapshot = Snapshot::new(value.clone(), meta.clone());
             for category in [DbrCategory::Graphics, DbrCategory::Control] {
-                let dbr = Dbr::from_value_and_meta(category, &value, &meta).unwrap();
+                let dbr = Dbr::from_snapshot(category, &snapshot).unwrap();
                 // Including through the bytes that are sent
                 let (count, bytes) = dbr.to_bytes(None);
                 let dbr = Dbr::from_bytes(dbr.data_type(), count, &bytes).unwrap();
@@ -629,7 +630,7 @@ mod tests {
                         .filter(|_| category == DbrCategory::Control),
                     ..meta.clone()
                 };
-                assert_eq!(dbr.to_value_and_meta(), (value.clone(), expected));
+                assert_eq!(dbr.to_snapshot(), Snapshot::new(value.clone(), expected));
             }
         }
     }
@@ -653,7 +654,7 @@ mod tests {
                     category,
                 };
                 let projected =
-                    Dbr::from_value_and_meta(category, &Value::from(&value), &Meta::new()).unwrap();
+                    Dbr::from_snapshot(category, &Snapshot::new(&value, Meta::new())).unwrap();
                 let converted = Dbr::Basic(value.clone()).convert_to(kind).unwrap();
                 assert_eq!(projected, converted);
             }
@@ -668,8 +669,8 @@ mod tests {
             limit_high: 1e9,
             min_step: 0.0,
         });
-        let dbr = Dbr::from_value_and_meta(DbrCategory::Control, &Value::from(1i8), &meta).unwrap();
-        let control = dbr.to_value_and_meta().1.control.unwrap();
+        let dbr = Dbr::from_snapshot(DbrCategory::Control, &Snapshot::new(1i8, meta)).unwrap();
+        let control = dbr.to_snapshot().meta.control.unwrap();
         assert_eq!((control.limit_low, control.limit_high), (0.0, 255.0));
     }
 
@@ -753,8 +754,7 @@ mod tests {
     #[test]
     fn missing_metadata_falls_back_to_defaults() {
         let before = std::time::SystemTime::now();
-        let dbr =
-            Dbr::from_value_and_meta(DbrCategory::Time, &Value::from(1i32), &Meta::new()).unwrap();
+        let dbr = Dbr::from_snapshot(DbrCategory::Time, &Snapshot::new(1i32, Meta::new())).unwrap();
         let Dbr::Time {
             status, timestamp, ..
         } = &dbr
@@ -766,8 +766,7 @@ mod tests {
 
         // A value the neutral model can hold but CA cannot still fails, per variant
         assert_eq!(
-            Dbr::from_value_and_meta(DbrCategory::Time, &Value::from(1i64), &Meta::new())
-                .unwrap_err(),
+            Dbr::from_snapshot(DbrCategory::Time, &Snapshot::new(1i64, Meta::new())).unwrap_err(),
             DbrConversionError::IntegerTooWide(ScalarType::Long)
         );
     }
@@ -809,7 +808,7 @@ mod tests {
     }
 
     /// The projection does not disturb the existing wire path: bytes out are identical
-    /// whether the DBR was built directly or via `(Value, Meta)`.
+    /// whether the DBR was built directly or via a `Snapshot`.
     #[test]
     fn projected_dbrs_encode_identically() {
         let timestamp = UNIX_EPOCH + Duration::from_secs(1_741_731_609);
@@ -818,8 +817,8 @@ mod tests {
             timestamp,
             value: DbrValue::Long(vec![42]),
         };
-        let (value, meta) = direct.to_value_and_meta();
-        let projected = Dbr::from_value_and_meta(DbrCategory::Time, &value, &meta).unwrap();
+        let snapshot = direct.to_snapshot();
+        let projected = Dbr::from_snapshot(DbrCategory::Time, &snapshot).unwrap();
 
         let wire_type = DbrType {
             basic_type: crate::dbr::DbrBasicType::Long,

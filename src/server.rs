@@ -35,7 +35,7 @@ use crate::{
         get_default_beacon_period, get_default_beacon_port, get_default_server_port,
         new_reusable_udp_socket,
     },
-    value::{Value, meta::Meta},
+    value::Snapshot,
 };
 
 /// Serve data to CA clients by managing the Circuit/Channel lifecycles and interfacing with [`Provider`].
@@ -480,7 +480,7 @@ struct PVSubscription {
     mask: MonitorMask,
     /// The provider's handle on this subscription, to hand back when cancelling
     subscriber: SubscriberId,
-    receiver: broadcast::Receiver<(Value, Meta)>,
+    receiver: broadcast::Receiver<Snapshot>,
 }
 
 impl<L: Provider> Circuit<L> {
@@ -671,7 +671,7 @@ impl<L: Provider> Circuit<L> {
                 // Most of these will be empty. Only take what is queued: waiting here would
                 // stop the circuit from servicing anything else.
                 for _ in 0..subscription.receiver.len() {
-                    let (value, meta) = match subscription.receiver.try_recv() {
+                    let snapshot = match subscription.receiver.try_recv() {
                         Ok(v) => v,
                         Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                         Err(TryRecvError::Lagged(n)) => {
@@ -679,13 +679,13 @@ impl<L: Provider> Circuit<L> {
                             continue;
                         }
                     };
-                    debug!("Circuit got update notification: {value:?} {meta:?}");
+                    debug!("Circuit got update notification: {snapshot:?}");
                     // Only these can carry all of the metadata
                     let category = match subscription.data_type.category {
                         c @ (DbrCategory::Graphics | DbrCategory::Control) => c,
                         _ => DbrCategory::Time,
                     };
-                    let dbr = match Dbr::from_value_and_meta(category, &value, &meta)
+                    let dbr = match Dbr::from_snapshot(category, &snapshot)
                         .map_err(|e| {
                             error!("Cannot represent an update as a CA value: {e}");
                             ErrorCondition::NoConvert
@@ -1104,7 +1104,7 @@ mod tests {
         providers::{IntercomProvider, SubscriberId, intercom::Intercom},
         utils::test::{SubscriptionTracker, bare_test_client, test_server},
         value::{
-            Value,
+            Snapshot, Value,
             meta::{Display, Meta},
         },
     };
@@ -1351,7 +1351,7 @@ mod tests {
             data_count: usize,
             mask: MonitorMask,
             trigger: mpsc::Sender<String>,
-        ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
+        ) -> Result<(SubscriberId, broadcast::Receiver<Snapshot>), ErrorCondition> {
             self.inner
                 .monitor_value(pv_name, data_type, data_count, mask, trigger)
         }
@@ -1431,7 +1431,7 @@ mod tests {
     /// Has one PV, with updates that are sent by the test
     #[derive(Clone)]
     struct Updates(
-        broadcast::Sender<(Value, Meta)>,
+        broadcast::Sender<Snapshot>,
         mpsc::Sender<mpsc::Sender<String>>,
     );
     impl Default for Updates {
@@ -1453,7 +1453,7 @@ mod tests {
             _: usize,
             _: MonitorMask,
             trigger: mpsc::Sender<String>,
-        ) -> Result<(SubscriberId, broadcast::Receiver<(Value, Meta)>), ErrorCondition> {
+        ) -> Result<(SubscriberId, broadcast::Receiver<Snapshot>), ErrorCondition> {
             self.1.try_send(trigger).unwrap();
             Ok((SubscriberId::new(), self.0.subscribe()))
         }
@@ -1488,7 +1488,7 @@ mod tests {
             ..Default::default()
         });
         for value in [Value::from(1.5), Value::from(1i64), Value::from(2.5)] {
-            let _ = updates.send((value.clone(), meta.clone()));
+            let _ = updates.send(Snapshot::new(value.clone(), meta.clone()));
             trigger.send("TEST".to_string()).await.unwrap();
             let ClientMessage::EventAddResponse(update) = next_message(&mut client).await else {
                 panic!("did not get a subscription response");
@@ -1501,7 +1501,7 @@ mod tests {
             assert_eq!(update.status_code, ErrorCondition::Normal);
             let dbr = Dbr::from_bytes(update.data_type, 1, &update.data).unwrap();
             assert_eq!(Value::from(f64::try_from(dbr.value()).unwrap()), value);
-            assert_eq!(dbr.to_value_and_meta().1.display, meta.display);
+            assert_eq!(dbr.to_snapshot().meta.display, meta.display);
         }
     }
 
