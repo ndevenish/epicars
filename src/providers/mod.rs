@@ -3,6 +3,8 @@
 pub mod intercom;
 pub use intercom::IntercomProvider;
 
+pub use crate::messages::{Access, ErrorCondition, MonitorMask};
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{
@@ -10,10 +12,7 @@ use tokio::sync::{
     mpsc::{self},
 };
 
-use crate::{
-    dbr::{Dbr, DbrType},
-    messages::{self, ErrorCondition, MonitorMask},
-};
+use crate::dbr::{Dbr, DbrType};
 
 /// An opaque handle to one subscription, allocated by the [`Provider`] that owns it.
 ///
@@ -65,8 +64,8 @@ pub trait Provider: Sync + Send + Clone + Default + 'static {
         pv_name: &str,
         client_user_name: Option<&str>,
         client_host_name: Option<&str>,
-    ) -> messages::Access {
-        messages::Access::Read
+    ) -> Access {
+        Access::Read
     }
 
     /// Write a value sent by a client to a PV

@@ -16,7 +16,7 @@
 //!
 //! EPICArs approaches the problem by separating:
 //!
-//! - Mapping and serialization/deserialization of message types, in module [messages].
+//! - Mapping and serialization/deserialization of message types, which is internal.
 //! - Representing data for transferring back and forth (["DBR" types]) via CA in module
 //!   [dbr].
 //! - A [Server] that manages connection lifecycles and other connection protocols.
@@ -96,7 +96,7 @@ pub use crate::client::{Client, ClientBuilder};
 
 pub mod dbr;
 
-pub mod messages;
+mod messages;
 
 pub use crate::providers::Provider;
 

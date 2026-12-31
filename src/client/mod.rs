@@ -17,6 +17,8 @@ pub use broadcasts::{BroadcastEvent, BroadcastWatcher, BroadcastWatcherBuilder};
 pub use client::{Client, ClientBuilder, GetError, PutError};
 pub use connection::{ConnectionClosed, ConnectionState, ConnectionWatcher};
 pub use put::PutValue;
-pub use receivers::{Subscription, Watcher, WatcherError};
+pub use receivers::{
+    SubscriberRecvError, SubscriberTryRecvError, Subscription, Watcher, WatcherError,
+};
 pub use repeater::RepeaterMode;
-pub use searcher::{Searcher, SearcherBuilder};
+pub use searcher::{CouldNotFindError, Searcher, SearcherBuilder};

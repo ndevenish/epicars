@@ -26,7 +26,8 @@ To try things by hand, there are `caget`, `camonitor` and `simple-intercom` in `
 
 ## Architecture
 
-- `messages.rs` parses and writes the raw CA messages, for both the client and the server.
+- `messages.rs` parses and writes the raw CA messages, for both the client and the server. It is
+  private, and the few types that users need are exported from `providers`.
 - `dbr.rs` has the CA data types. `DbrValue` is an array of one basic type, and `Dbr` is a value
   with the metadata of its category (`STS`, `TIME`, `GR`, `CTRL`). Conversions between types, and to
   and from Rust types, are here.
@@ -63,8 +64,9 @@ Things that are easy to get wrong:
 - Never use the real CA ports or repeater, as other programs on the host may be using them. Use
   `utils::connected_client_server`, which binds ephemeral ports and turns beacons off. Otherwise,
   set `RepeaterMode::RegisterOnly` or a different repeater port.
-- `connection_tests.rs` and `unresponsive_tests.rs` use scripted servers made from raw messages, to
-  test what a well-behaved server would not do.
+- `messages` is private, so tests that need raw messages go in `src/`. `connection_tests.rs` and
+  `unresponsive_tests.rs` in `src/client/` use them for scripted servers, to test what a
+  well-behaved server would not do.
 
 ## Git commit messages
 

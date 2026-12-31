@@ -12,11 +12,7 @@ use std::{
     time::Duration,
 };
 
-use epicars::{
-    Client, ClientBuilder,
-    client::RepeaterMode,
-    messages::{AsBytes, CAMessage, RepeaterConfirm, RepeaterRegister, RsrvIsUp},
-};
+use epicars::{Client, ClientBuilder, client::RepeaterMode};
 use tokio::{
     net::UdpSocket,
     time::{Instant, sleep, timeout},
@@ -24,6 +20,18 @@ use tokio::{
 
 /// Clients can take 10 seconds to notice that a repeater has gone
 const LIMIT: Duration = Duration::from_secs(14);
+
+/// A message with no payload, as sent to or from a repeater
+fn message(command: u16, count: u16, address: Ipv4Addr) -> [u8; 16] {
+    let mut message = [0; 16];
+    message[..2].copy_from_slice(&command.to_be_bytes());
+    message[6..8].copy_from_slice(&count.to_be_bytes());
+    message[12..].copy_from_slice(&address.octets());
+    message
+}
+const BEACON: u16 = 13;
+const REPEATER_CONFIRM: u16 = 17;
+const REPEATER_REGISTER: u16 = 24;
 
 async fn local_socket() -> UdpSocket {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
@@ -51,11 +59,11 @@ async fn client(mode: RepeaterMode, repeater_port: u16) -> (Client, UdpSocket) {
 async fn has_repeater(port: u16) -> bool {
     let socket = local_socket().await;
     let client_ip = Ipv4Addr::LOCALHOST;
-    let register = RepeaterRegister { client_ip }.as_bytes();
+    let register = message(REPEATER_REGISTER, 0, client_ip);
     let _ = socket.send_to(&register, (client_ip, port)).await;
     let mut buf = [0; 100];
     match timeout(Duration::from_millis(100), socket.recv(&mut buf)).await {
-        Ok(Ok(size)) => RepeaterConfirm::parse(&buf[..size]).is_ok(),
+        Ok(Ok(size)) => size == 16 && buf[..2] == REPEATER_CONFIRM.to_be_bytes(),
         _ => false,
     }
 }
@@ -78,12 +86,9 @@ async fn assert_gets_beacons(search: &UdpSocket, repeater_port: u16) {
     // seconds of not being answered, there are not otherwise this many.
     for server_port in 1..=4 {
         while search.try_recv(&mut buf).is_ok() {}
-        let beacon = RsrvIsUp {
-            server_port,
-            ..Default::default()
-        };
+        let beacon = message(BEACON, server_port, Ipv4Addr::UNSPECIFIED);
         let repeater = SocketAddr::from((Ipv4Addr::LOCALHOST, repeater_port));
-        server.send_to(&beacon.as_bytes(), repeater).await.unwrap();
+        server.send_to(&beacon, repeater).await.unwrap();
         // They react at most once a second, plus a random amount
         let wait = Duration::from_millis(1200);
         searches += u32::from(timeout(wait, search.recv(&mut buf)).await.is_ok());
