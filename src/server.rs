@@ -24,7 +24,7 @@ use tokio_util::{codec::FramedRead, sync::CancellationToken};
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    dbr::{Dbr, DbrCategory, DbrType},
+    dbr::{Dbr, DbrType},
     messages::{
         self, AccessRights, AsBytes, CAMessage, CreateChannel, CreateChannelResponse, ECAError,
         ErrorCondition, EventAddResponse, Message, MessageError, MonitorMask, RawMessageDecoder,
@@ -680,20 +680,13 @@ impl<L: Provider> Circuit<L> {
                         }
                     };
                     debug!("Circuit got update notification: {snapshot:?}");
-                    // Only these can carry all of the metadata
-                    let category = match subscription.data_type.category {
-                        c @ (DbrCategory::Graphics | DbrCategory::Control) => c,
-                        _ => DbrCategory::Time,
-                    };
-                    let dbr = match Dbr::from_snapshot(category, &snapshot)
-                        .map_err(|e| {
-                            error!("Cannot represent an update as a CA value: {e}");
-                            ErrorCondition::NoConvert
-                        })
-                        .and_then(|dbr| dbr.convert_to(subscription.data_type))
-                    {
+                    let dbr = match Dbr::from_snapshot_as(subscription.data_type, &snapshot) {
                         Ok(dbr) => dbr,
                         Err(e) => {
+                            error!(
+                                "Cannot send an update to {} as {:?}",
+                                c.name, subscription.data_type
+                            );
                             response.push(Message::EventAddResponse(EventAddResponse::failure(
                                 subscription.data_type,
                                 subscription.subscription_id,
@@ -1104,7 +1097,7 @@ mod tests {
         providers::{IntercomProvider, SubscriberId, intercom::Intercom},
         utils::test::{SubscriptionTracker, bare_test_client, test_server},
         value::{
-            Snapshot, Value,
+            Snapshot, Structure, Value,
             meta::{Display, Meta},
         },
     };
@@ -1487,14 +1480,15 @@ mod tests {
             limit_high: 5.0,
             ..Default::default()
         });
-        for value in [Value::from(1.5), Value::from(1i64), Value::from(2.5)] {
+        let structure = Value::from(Structure::new());
+        for value in [Value::from(1.5), structure.clone(), Value::from(2.5)] {
             let _ = updates.send(Snapshot::new(value.clone(), meta.clone()));
             trigger.send("TEST".to_string()).await.unwrap();
             let ClientMessage::EventAddResponse(update) = next_message(&mut client).await else {
                 panic!("did not get a subscription response");
             };
-            if value == Value::from(1i64) {
-                // This is the only type here that CA does not have
+            if value == structure {
+                // This is the only one here that CA cannot send
                 assert_eq!(update.status_code, ErrorCondition::NoConvert);
                 continue;
             }

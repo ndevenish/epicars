@@ -27,6 +27,55 @@ fn local_watcher_starts_with_latest_store_without_receivers() {
     }
 }
 
+/// A watcher has the same type wherever it came from, and can also give the metadata
+#[tokio::test]
+async fn watchers_do_not_depend_on_the_source() {
+    use epicars::client::{Watcher, WatcherError};
+    use epicars::value::{FromSnapshot, Snapshot, Value, meta::Meta};
+
+    struct Stamped(i32, bool);
+    impl FromSnapshot for Stamped {
+        fn from_snapshot(snapshot: &Snapshot) -> Option<Stamped> {
+            let value = i32::from_snapshot(snapshot)?;
+            Some(Stamped(value, snapshot.meta.timestamp.is_some()))
+        }
+    }
+
+    let mut provider = IntercomProvider::new();
+    let pv = provider.add_pv("A", 1i32).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    let limit = Duration::from_secs(2);
+
+    let values = pv.watch_as::<Value>();
+    let metas = pv.watch_as::<Meta>();
+    let snapshots = pv.watch_as::<Snapshot>();
+    let stamped = pv.watch_as::<Stamped>();
+    let wrong = pv.watch_as::<String>();
+    let mut watchers: [Watcher<i32>; 2] = [pv.watch(), client.watch("A")];
+    let mut remote_value: Watcher<Value> = client.watch("A");
+    assert!(!watchers[0].same_channel(&watchers[1]));
+    assert!(watchers[0].same_channel(&watchers[0].clone()));
+
+    pv.store(2);
+    for watcher in &mut watchers {
+        let found = tokio::time::timeout(limit, watcher.wait_for(|v| *v == 2)).await;
+        assert_eq!(found.unwrap().unwrap(), 2);
+        assert_eq!(watcher.borrow_and_update().unwrap(), 2);
+        assert!(!watcher.has_changed().unwrap());
+    }
+    // CA does not say whether this is a single number or an array of one
+    let found = remote_value.wait_for(|v| *v == Value::from(vec![2i32]));
+    tokio::time::timeout(limit, found).await.unwrap().unwrap();
+
+    let snapshot = snapshots.borrow().unwrap();
+    assert_eq!(snapshot.value, Value::from(2i32));
+    assert!(snapshot.meta.timestamp.is_some());
+    assert_eq!(values.borrow().unwrap(), snapshot.value);
+    assert_eq!(metas.borrow().unwrap(), snapshot.meta);
+    assert!(matches!(stamped.borrow(), Ok(Stamped(2, true))));
+    assert!(matches!(wrong.borrow(), Err(WatcherError::NoConvert(s)) if *s == snapshot));
+}
+
 #[tokio::test]
 async fn test_events() {
     let _ = tracing_subscriber::fmt()
@@ -280,4 +329,71 @@ async fn prefixed_monitor_receives_updates_after_initial_read() {
         .expect("PRE:A missed an update stored under A")
         .unwrap();
     assert_eq!(update, 1);
+}
+
+/// The padding is only for CA, as the text itself does not have any
+#[tokio::test]
+async fn text_updates_are_padded_for_clients() {
+    use epicars::value::Value;
+
+    let mut provider = IntercomProvider::new();
+    let pv = provider
+        .build_pv("TEXT", "start".to_string())
+        .minimum_length(10)
+        .build()
+        .unwrap();
+    let watcher = pv.watch();
+    let mut local = pv.subscribe();
+    let (client, _server) = connected_client_server(provider).await;
+    let mut updates = client.subscribe::<Vec<i8>>("TEXT");
+    let limit = Duration::from_secs(2);
+    for text in ["start", "new", "longer than ten", "short"] {
+        pv.store(text.to_string());
+        assert_eq!(watcher.borrow().unwrap(), text);
+        assert_eq!(local.recv().await.ok().unwrap(), text);
+    }
+    // The last of these, whether or not the first ones were seen
+    let last = tokio::time::timeout(limit, async {
+        loop {
+            let bytes = updates.recv().await.unwrap();
+            if bytes.starts_with(&b"short".map(|b| b as i8)) {
+                return bytes;
+            }
+        }
+    });
+    let bytes = last.await.expect("no update");
+    assert_eq!(bytes.len(), "longer than ten".len());
+    assert!(bytes[5..].iter().all(|b| *b == 0));
+    assert_eq!(client.get::<Vec<i8>>("TEXT").await.unwrap(), bytes);
+    assert_eq!(Value::from(pv.load()), Value::from("short"));
+}
+
+/// An application can use its own types, and only accept what it can load
+#[tokio::test]
+async fn application_types() {
+    use epicars::value::Value;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Percent(f64);
+    impl From<Percent> for Value {
+        fn from(value: Percent) -> Value {
+            value.0.into()
+        }
+    }
+    impl TryFrom<&Value> for Percent {
+        type Error = ();
+        fn try_from(value: &Value) -> Result<Percent, ()> {
+            let number = f64::try_from(value).map_err(|_| ())?;
+            let valid = (0.0..=100.0).contains(&number);
+            valid.then_some(Percent(number)).ok_or(())
+        }
+    }
+
+    let mut provider = IntercomProvider::new();
+    let pv = provider.add_pv("POWER", Percent(50.0)).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    client.put("POWER", 75i32).await.unwrap();
+    assert_eq!(pv.load(), Percent(75.0));
+    assert!(client.put("POWER", 101i32).await.is_err());
+    assert_eq!(pv.load(), Percent(75.0));
 }

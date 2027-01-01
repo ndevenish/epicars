@@ -9,6 +9,9 @@ use crate::dbr::{DbrBasicType, DbrValue, MAX_STRING_SIZE};
 /// - To anything else it is sent as a string, which the server converts. For example, `"5"`
 ///   written to a number is 5, and the name of a choice written to an enum selects it.
 ///
+/// CA does not have a signed byte, so a negative `i8` is sent as a larger type, unless the PV is also
+/// bytes.
+///
 /// A [`DbrValue`] is sent as whatever type it is, so one made from a `&str` is a `Char` array,
 /// and not text.
 ///
@@ -18,6 +21,8 @@ use crate::dbr::{DbrBasicType, DbrValue, MAX_STRING_SIZE};
 pub struct PutValue {
     value: DbrValue,
     text: Option<String>,
+    /// Whether this came from `i8`, which has a sign that `Char` does not
+    signed_bytes: bool,
 }
 
 impl PutValue {
@@ -25,7 +30,16 @@ impl PutValue {
     pub(super) fn for_type(self, native_type: DbrBasicType) -> Option<DbrValue> {
         let value = match self.text {
             Some(text) if native_type != DbrBasicType::Char => DbrValue::String(vec![text]),
-            _ => self.value,
+            _ => match self.value {
+                DbrValue::Char(items)
+                    if self.signed_bytes
+                        && native_type != DbrBasicType::Char
+                        && items.iter().any(|n| *n < 0) =>
+                {
+                    DbrValue::Int(items.into_iter().map(i16::from).collect())
+                }
+                value => value,
+            },
         };
         // Strings are sent with a terminating null, and must not be cut short
         match &value {
@@ -40,6 +54,7 @@ impl From<String> for PutValue {
         PutValue {
             value: text.as_str().into(),
             text: Some(text),
+            signed_bytes: false,
         }
     }
 }
@@ -52,24 +67,22 @@ impl From<&str> for PutValue {
 
 macro_rules! impl_put_value_from {
     ($($typ:ty),*) => {
+        impl_put_value_from!(signed_bytes: false, $($typ),*);
+    };
+    (signed_bytes: $signed:literal, $($typ:ty),*) => {
         $(impl From<$typ> for PutValue {
             fn from(value: $typ) -> Self {
                 PutValue {
                     value: value.into(),
                     text: None,
+                    signed_bytes: $signed,
                 }
             }
         })*
     };
 }
-impl_put_value_from!(DbrValue, bool, i8, i16, i32, f32, f64);
-impl_put_value_from!(&i8, &i16, &i32, &f32, &f64);
-impl_put_value_from!(Vec<String>, Vec<i8>, Vec<i16>, Vec<i32>, Vec<f32>, Vec<f64>);
-impl_put_value_from!(
-    &Vec<String>,
-    &Vec<i8>,
-    &Vec<i16>,
-    &Vec<i32>,
-    &Vec<f32>,
-    &Vec<f64>
-);
+impl_put_value_from!(signed_bytes: true, i8, &i8, Vec<i8>, &Vec<i8>);
+impl_put_value_from!(DbrValue, bool, i16, i32, f32, f64);
+impl_put_value_from!(&i16, &i32, &f32, &f64);
+impl_put_value_from!(Vec<String>, Vec<i16>, Vec<i32>, Vec<f32>, Vec<f64>);
+impl_put_value_from!(&Vec<String>, &Vec<i16>, &Vec<i32>, &Vec<f32>, &Vec<f64>);

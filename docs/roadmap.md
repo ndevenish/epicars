@@ -19,9 +19,9 @@ Line numbers are for `main` at `0a1df1d`, before step 1, so search for the names
 ## Where things stand
 
 Steps 0, 1, 1A, 1B and 1C are done, and 0.2.0 was released on 2026-12-31. `main` is now 0.3.0, as
-step 2 changes the provider interface. `claude_pva` is merged. **2.5 is next:** store the type that
-the application chose. Then add metadata and alarms over CA in Step 2A, and a derive macro for whole
-devices in Step 2B, before extracting the shared core in Step 3.
+step 2 changes the provider interface. `claude_pva` is merged, and PVs store the type that the application
+chose. **2.6 is next**, which is small. Then add metadata and alarms over CA in Step 2A, and a derive
+macro for whole devices in Step 2B, before extracting the shared core in Step 3.
 
 The review records the original evidence. Track implementation status here and use
 the PVA plan for wire details. Its original server-only estimate does not cover this
@@ -38,7 +38,7 @@ Known gaps in metadata, addressed by 1A.5 to 1A.7, 2A, 3.7c and 6.3:
 
 - Every PV reports "no alarm", and an application has no way to set one.
 - Units, precision and limits cannot be set, so clients get blanks and the full range of the type.
-- `Watcher` and `Subscription` give only the value, not its alarm or timestamp.
+- From a `Client`, `Watcher` and `Subscription` give only the value, not its alarm or timestamp.
 - The server ignores the event mask, so every subscriber gets every update.
 
 ## Working rules
@@ -133,29 +133,22 @@ Still to do:
 - [x] **2.4 Keep `pva` private.** Like `messages` (1C.2) it is the raw protocol, which users should not
   depend on. `value` stays public. Nothing uses the module until step 4, so it allows dead code and
   unused imports until then.
-- [ ] **2.5 Store the type that the application chose.** Values still become a CA type on their way
-  into a PV. That turns every number into an array, a `String` into an array of bytes, and a `bool`
-  into a byte, and PVA would show clients the result. Metadata and enums (2A) would also be built on
-  this, so do it first.
-  - Convert straight from the Rust type to `Value`, and only convert to a CA type where a CA client
-    reads or writes. Keep the CA types that clients see today, such as a `Char` array for a `String`.
-  - Convert writes to the type of the PV, with the same rules for each protocol. Bytes written to
-    text have to be UTF-8, or the write is refused. This replaces `DefaultEpicsClass::is_text`.
-  - Allow types that CA lacks, such as `u32`. Decide what a CA client gets for a value that does not
-    fit, or a type like `i64` that never does. An IOC sends `u16` as `Long`, and `u32`, `i64` and
-    `u64` as `Double`.
-  - Treat bytes as an IOC does. CA's `Char` is unsigned, and is used for `i8`, `u8` and text, so -1 is
-    sent as 255. Only the type of the PV says which it is:
-    - Reading `i8` or `u8` as a string gives the number, so 65 is `"65"`, and an array gives a string
-      for each number. Now they are read as text, so 65 is `"A"`. A `String` still gives its text.
-    - Send `u8` as `Char`. Now `Value` widens it to `Int`.
-    - Our client must read a `Char` as unsigned when converting it to a larger type. Now 200 becomes
-      -56. Reading it as an `i8` or as text gives the same bytes as before.
-  - Pad to the minimum length without converting to a CA type and back.
-  - `Watcher` and `Intercom::watch` still use `Dbr`, so change those as well.
-
-  *Done when* the stored `Value` of a number, `String` and `bool` are each a scalar of that type, an
-  array stays an array at any length including one, and every existing CA test passes unchanged.
+- [x] **2.5 Store the type that the application chose.** A PV keeps its `Value` as it was given, and
+  only converts where a CA client reads or writes. The rules are in `value/ca.rs`. Later steps need
+  to know that:
+  - An application's own type needs `From<T> for Value` and `TryFrom<&Value> for T`, and nothing from
+    CA. Keep it that way, for 2A.1's enums and for single structured PVs (see Later).
+  - An enum is an `enum_t` structure, as in PVA, so a `u16` is only ever a number. Its choices are
+    part of the value, but nothing sets them until 2A.1.
+  - Convert to the type that a client asked for directly from the `Value`, as a `Char` could be `i8`,
+    `u8` or text.
+  - Text has nowhere to put its padding, so `Snapshot` has a private minimum length for CA.
+  - `Watcher<T>` is for applications, so does not say which protocol it is from. Privately, it receives
+    either a `Dbr` or a `Snapshot`, until 6.3 makes that always a `Snapshot`. `FromSnapshot` is what an
+    application can ask for, such as `watch_as::<Meta>()`.
+- [ ] **2.6 Arrays of unions, and of variant unions**, which `Value` and `Field` do not have. We refuse
+  the type of a PV that has one, but EPICS base allows them. Add these before 0.3.0, as new variants
+  would break any `match` on these types.
 
 ## Step 2A: metadata and alarms over CA
 
@@ -180,10 +173,10 @@ Until 3.7c, every subscriber still gets every update, whatever its event mask.
   - Reading one as a string gives the name of the current choice, as an IOC does. Now it is an error.
   - Accept writes of a choice's name, or of its number, either as a number or as text. Refuse
     anything else. Now `convert_to` refuses every number, and `parse_into` reaches a `todo!()`.
-  - Both need the choices, which `DbrValue` does not have, so convert where `Meta` is available.
+  - Both need the choices, which are in the `enum_t` value (2.5) but not in a `DbrValue`, so convert
+    in `value/ca.rs`. Send them in CA's `GR` and `CTRL` types.
   - Let an application use its own Rust enum as the type of a PV, with the choices coming from a
-    trait that it implements, which 2B.4 can derive. `build_pv` must not need `Default` for this, as
-    it does now without using it.
+    trait that it implements, which 2B.4 can derive.
 
   Let the application change limits while running, such as `set_alarm_limits(5.0, 90.0)`. This is a
   property change (3.7c), and works out any automatic alarm again (3.7d). Clients cannot change
@@ -197,8 +190,11 @@ Until 3.7c, every subscriber still gets every update, whatever its event mask.
   once, and `set_alarm(alarm)` changes only the alarm. An alarm stays until the application changes
   it: a plain `store()`, or a write from a client, keeps it. Document this, as EPICS records differ
   by working out their alarm again each time they process. The numeric `status` means different
-  things in CA and PVA, so store the cause in a neutral form and convert it for each. Only PVA can
-  carry the message. An automatic `_RBV` PV has the same alarm.
+  things in CA and PVA. CA has the specific cause, such as `HIHI`, and PVA only where it came from,
+  such as a device or a record. So have the application set the CA one, as an enum, and work out the
+  other, as that is not possible in reverse. `Alarm::status` is public, so change it before 0.3.0.
+  Only PVA can carry the message, where an IOC puts the specific cause. An automatic `_RBV`
+  PV has the same alarm.
   *Done when* a CA monitor sees an alarm raised, kept across a plain `store()` and a client's
   write, and cleared, without needing the value to change, and
   `store_with_alarm` never shows the new value with the old alarm.
@@ -277,7 +273,7 @@ Items:
 Left for later:
 
 - **Acting on writes from clients.** `subscribe()` also reports the application's own stores, and
-  nothing can refuse a write. Devices will want both, but this belongs in `Intercom`, so that it also
+  nothing can refuse a write, or say later that it has finished. Devices will want both, but this belongs in `Intercom`, so that it also
   works without the macro. Decide it with 3.7, which changes how writes reach a provider.
 - **Using the same struct as a client**, to connect to a remote device. This needs step 6.
 
@@ -337,6 +333,12 @@ against the tests and memory measurements.
   and how to distinguish alarm, value and property changes for protocol filters.
   Move padding into the neutral layer and measure copies for scalars and waveforms.
 
+  Decide how an application acts on a client's write, both here and in the built-in provider:
+  refuse it, tell it apart from the application's own stores, and say later that it has finished,
+  such as when a motor stops moving. `write` above returns immediately, so cannot do the last of
+  these. CA's `WRITE_NOTIFY` and PVA's put both wait for the answer, and other requests on the same
+  circuit must carry on meanwhile. Settle this now, as changing it later breaks every provider.
+
   Type conversion moves into the CA server. `Default`, `MonitorMask`, `SubscriberId` and the
   trigger channel all go. This breaks existing `Provider` implementations, so note it in the
   release notes with a migration example. Move `IntercomProvider` to the core; `store()` must
@@ -350,7 +352,10 @@ Settle 3.7c along with 3.7, as it affects the same interface. (3.7a and 3.7b are
 - [ ] **3.7c Say what changed in each update**: any of value, alarm and property (metadata). This
   goes in `Update` and not in `Snapshot`, as it means nothing for a read. CA
   compares this with the subscriber's event mask, and PVA uses it to mark the changed fields
-  (PVA plan 2.9 marks all of them). An IOC sends the following, which we should match:
+  (PVA plan 2.9 marks all of them). Applications can also ask for it, as a `Watcher<Update>` or a
+  `Subscription<Update>`. `FromSnapshot` can get a `from_update` method for this, with a default that
+  uses only the snapshot. A watcher skips values, so combine the changes since it last looked.
+  An IOC sends the following, which we should match:
 
   | Change | Subscribers notified |
   |---|---|
@@ -456,9 +461,11 @@ The CA client moves first, so that the PVA client is written once, in the final 
   appeared (1.11), but not the repeater, which only makes sense with an operating system.
 - [ ] **6.3 Make `Watcher` and `Subscription` protocol-neutral**, holding a neutral value with
   its metadata. Let applications read the alarm, timestamp and metadata, which `Watcher` and
-  `Subscription` discard today. Subscribe to alarm changes as well as values, and fetch the
-  metadata on connecting, as CA value updates do not include it. Make `put` take a neutral value
-  in place of `PutValue`, including from references (`&i32`, `&Vec<f64>`) as it does now, and
+  `Subscription` discard today: `T` can be anything with `FromSnapshot`, as `Intercom::watch_as`
+  already allows, so `client.watch::<Snapshot>` and `::<Meta>` work. Subscribe to alarm changes as
+  well as values, and fetch the metadata on connecting, as CA value updates do not include it.
+  Decide whether one item from CA is a scalar, as `client.watch::<Value>` now gives an array
+  of one. Make `put` take a neutral value in place of `PutValue`, including from references (`&i32`, `&Vec<f64>`) as it does now, and
   keep the CA rule that text goes to a `Char` PV as bytes and to anything else as a string.
   *Done when* a watcher sees an alarm change without a new value, the desktop client
   runs on 6.1 to 6.3 and every step 1 test still passes.
@@ -478,6 +485,15 @@ The CA client moves first, so that the PVA client is written once, in the final 
   *Done when* it works on a real board, including across a server restart.
 
 ---
+
+## Later
+
+These are not needed by any step above, but should stay possible.
+
+- **Structs as single structured PVs**, such as an `Intercom<Motor>` that PVA clients see as one PV.
+  This is unlike 2B, which makes a PV for each field. It needs the PVA server (step 4), and a derive
+  to convert the struct to and from a `Structure`. Decide what CA clients see, which could be nothing,
+  or the `value` field if it has one.
 
 ## Changes to the PVA plan
 

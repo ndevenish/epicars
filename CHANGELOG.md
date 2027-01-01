@@ -11,10 +11,26 @@ version can have breaking changes.
   so that they do not depend on the protocol. For a number, send `Snapshot::now(number)` instead of
   `Dbr::Basic(number.into())`. If you already have a `Dbr`, then use `dbr.to_snapshot()`. This loses
   alarm and warning limits, and the choices of an enum. More of this trait will change before the release.
+- **If you use your own type for a PV:** implement `From<YourType> for Value` and
+  `TryFrom<&Value> for YourType`, instead of the same for `DbrValue`. `DefaultEpicsClass` is gone. To
+  choose a record type, use `PVBuilder::class_name`.
+- `WatcherError::NoConvert` contains a `Snapshot` instead of a `Dbr`, and `Watcher::new` is now private,
+  so that a `Watcher` does not depend on the protocol.
+- Reading a `Char` PV as a larger type gives 0 to 255, such as with `client.get::<i32>`, because CA's
+  `Char` is unsigned. It was -128 to 127. Reading it as `i8` has not changed.
+- Writing several numbers to a PV with a single number is now refused. It kept all of them, and the
+  application only saw the first.
+- `minimum_length` does nothing for a PV with a single number.
 - The limits in `DbrGraphics::Char` and `DbrControl::Char` are now `u8`, as they are unsigned in CA.
 
 ### Added
 
+- PVs can be `u8`, `u16`, `u32`, `i64` or `u64`, or arrays of these or of `bool`. CA does not have
+  these types, so clients see the same as from an IOC: `Char` for `u8`, `Long` for `u16`, and `Double`
+  for the rest. Reading a 64-bit number as a string gives all of its digits.
+- `Intercom::watch_as`, to follow a PV as a `Snapshot` with its alarm and timestamp, as only the `Meta`
+  or `Value`, or as your own type by implementing `FromSnapshot`. Values from a `Client` do not have
+  their metadata yet.
 - The `value` module, with types that can also represent PVA data.
 - The `ca` feature, which is on by default and has everything except `value` and `utils`, and the
   `pva` feature, which does not do anything useful yet.
@@ -23,6 +39,10 @@ version can have breaking changes.
 
 ### Fixed
 
+- Reading an `i8` PV as a string gave the character with that code, such as `"A"` for 65, and not the
+  number. A `String` PV still gives its text.
+- Writing a number to a `String` PV stored the character with that code. It now stores the number as
+  text.
 - The default limits of a `Char` PV were sent as 128 to 127, instead of 0 to 255.
 
 ## 0.2.1 (2026-12-31)

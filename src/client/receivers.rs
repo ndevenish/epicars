@@ -6,6 +6,7 @@ use tokio::sync::{broadcast, watch};
 use crate::{
     client::{ConnectionState, ConnectionWatcher},
     dbr::{Dbr, DbrValue},
+    value::{FromSnapshot, Snapshot},
 };
 
 /// Why [`Subscription::recv`] or [`Subscription::blocking_recv`] failed
@@ -187,43 +188,119 @@ where
 ///
 /// Losing the connection does not count as a change, and the last value can still be read.
 /// Use [`Watcher::is_connected`] or [`Watcher::connection`] to find out whether it is live.
-pub struct Watcher<T>
-where
-    T: Clone + for<'a> TryFrom<&'a DbrValue>,
-{
-    watcher: watch::Receiver<Option<Dbr>>,
+pub struct Watcher<T> {
+    source: Source<T>,
     connection: ConnectionWatcher,
-    _phantom: PhantomData<T>,
+}
+
+/// Where a [`Watcher`] gets its values, which depends on what sends them
+enum Source<T> {
+    Dbr(Converted<Dbr, T>),
+    Snapshot(Converted<Snapshot, T>),
+}
+
+/// Do the same thing with either [`Source`]
+macro_rules! with_source {
+    ($source:expr, $converted:ident => $result:expr) => {
+        match $source {
+            Source::Dbr($converted) => $result,
+            Source::Snapshot($converted) => $result,
+        }
+    };
+}
+
+/// A receiver of `S`, and how to get a `T` from it
+struct Converted<S, T> {
+    receiver: watch::Receiver<Option<S>>,
+    /// Returns `None` if the value is not a type that can be converted
+    convert: fn(&S) -> Option<T>,
+    /// For reporting a value that did not convert
+    to_snapshot: fn(&S) -> Snapshot,
+}
+
+impl<S, T> Converted<S, T> {
+    fn borrow(&self) -> Result<T, WatcherError> {
+        let value = self.receiver.borrow();
+        let value = value.as_ref().ok_or(WatcherError::Uninitialised)?;
+        (self.convert)(value)
+            .ok_or_else(|| WatcherError::NoConvert(Box::new((self.to_snapshot)(value))))
+    }
+
+    fn borrow_and_update(&mut self) -> Result<T, WatcherError> {
+        let value = self.receiver.borrow_and_update();
+        let value = value.as_ref().ok_or(WatcherError::Uninitialised)?;
+        (self.convert)(value)
+            .ok_or_else(|| WatcherError::NoConvert(Box::new((self.to_snapshot)(value))))
+    }
+
+    async fn wait_for(
+        &mut self,
+        mut f: impl FnMut(&T) -> bool,
+    ) -> Result<T, watch::error::RecvError> {
+        let convert = self.convert;
+        let value = self
+            .receiver
+            .wait_for(|value| value.as_ref().and_then(convert).is_some_and(|v| f(&v)))
+            .await?;
+        Ok(value
+            .as_ref()
+            .and_then(convert)
+            .expect("Already converted in the predicate"))
+    }
+}
+
+impl<S, T> Clone for Converted<S, T> {
+    fn clone(&self) -> Self {
+        Self {
+            receiver: self.receiver.clone(),
+            convert: self.convert,
+            to_snapshot: self.to_snapshot,
+        }
+    }
 }
 
 /// Why a [`Watcher`] could not return its value
 #[derive(Error, Debug)]
 pub enum WatcherError {
     /// The value cannot be converted to the type of the watcher. Contains the value
-    #[error("Could not convert Dbr to type")]
-    NoConvert(Box<Dbr>),
+    #[error("Could not convert the value to type")]
+    NoConvert(Box<Snapshot>),
     /// No value has arrived yet
     #[error("The channel is uninitialised: Has not received it's initial value yet")]
     Uninitialised,
 }
 
-impl<T> Watcher<T>
-where
-    T: Clone + for<'a> TryFrom<&'a DbrValue>,
-{
-    /// Wrap a receiver that did not come from a client, so always counts as connected
-    pub fn new(inner: watch::Receiver<Option<Dbr>>) -> Self {
-        Self::with_connection(inner, ConnectionWatcher::always_connected())
+impl<T> Watcher<T> {
+    /// Watch values from a CA server
+    pub(crate) fn from_dbrs(
+        receiver: watch::Receiver<Option<Dbr>>,
+        connection: ConnectionWatcher,
+    ) -> Self
+    where
+        T: for<'a> TryFrom<&'a DbrValue>,
+    {
+        Self {
+            source: Source::Dbr(Converted {
+                receiver,
+                convert: |dbr| dbr.value().try_into().ok(),
+                to_snapshot: Dbr::to_snapshot,
+            }),
+            connection,
+        }
     }
 
-    pub(crate) fn with_connection(
-        inner: watch::Receiver<Option<Dbr>>,
-        connection: ConnectionWatcher,
-    ) -> Self {
+    /// Watch values from this program, so this always counts as connected
+    pub(crate) fn from_snapshots(receiver: watch::Receiver<Option<Snapshot>>) -> Self
+    where
+        T: FromSnapshot,
+    {
         Self {
-            watcher: inner,
-            connection,
-            _phantom: PhantomData,
+            source: Source::Snapshot(Converted {
+                receiver,
+                convert: T::from_snapshot,
+                to_snapshot: Snapshot::clone,
+            }),
+            connection: ConnectionWatcher::always_connected(),
         }
     }
 
@@ -252,16 +329,7 @@ where
     ///
     /// For details, see [`watch::Receiver::borrow`].
     pub fn borrow(&self) -> Result<T, WatcherError> {
-        TryInto::<T>::try_into(
-            self.watcher
-                .borrow()
-                .as_ref()
-                .ok_or(WatcherError::Uninitialised)?
-                .value(),
-        )
-        .map_err(|_| {
-            WatcherError::NoConvert(Box::new(self.watcher.borrow().as_ref().unwrap().clone()))
-        })
+        with_source!(&self.source, s => s.borrow())
     }
 
     /// Fetch the most recently sent value, and mark the value as seen.
@@ -276,15 +344,7 @@ where
     ///
     /// For details, see [`watch::Receiver::borrow_and_update`].
     pub fn borrow_and_update(&mut self) -> Result<T, WatcherError> {
-        let dbr = self.watcher.borrow_and_update();
-        if dbr.is_none() {
-            return Err(WatcherError::Uninitialised);
-        }
-        TryInto::<T>::try_into(dbr.clone().unwrap().value())
-            .ok()
-            .ok_or(WatcherError::NoConvert(Box::new(
-                dbr.clone().unwrap().clone(),
-            )))
+        with_source!(&mut self.source, s => s.borrow_and_update())
     }
 
     /// Wait for a change notification, then mark the newest value as seen.
@@ -298,7 +358,7 @@ where
     /// This method is cancel safe.
     ///
     pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
-        self.watcher.changed().await
+        with_source!(&mut self.source, s => s.receiver.changed().await)
     }
 
     /// Check if the channel contains an unobserved message.
@@ -311,7 +371,7 @@ where
     ///
     /// For details, see [`watch::Receiver::has_changed`].
     pub fn has_changed(&self) -> Result<bool, watch::error::RecvError> {
-        self.watcher.has_changed()
+        with_source!(&self.source, s => s.receiver.has_changed())
     }
 
     /// Mark the state has changed.
@@ -320,7 +380,7 @@ where
     ///
     /// For details, see [`watch::Receiver::mark_changed`].
     pub fn mark_changed(&mut self) {
-        self.watcher.mark_changed();
+        with_source!(&mut self.source, s => s.receiver.mark_changed());
     }
 
     /// Mark the state as unchanged.
@@ -329,12 +389,16 @@ where
     ///
     /// For details, see [`watch::Receiver::mark_unchanged`].
     pub fn mark_unchanged(&mut self) {
-        self.watcher.mark_unchanged();
+        with_source!(&mut self.source, s => s.receiver.mark_unchanged());
     }
 
     /// Returns `true` if both receivers belong to the same channel.
     pub fn same_channel(&self, other: &Self) -> bool {
-        self.watcher.same_channel(&other.watcher)
+        match (&self.source, &other.source) {
+            (Source::Dbr(a), Source::Dbr(b)) => a.receiver.same_channel(&b.receiver),
+            (Source::Snapshot(a), Source::Snapshot(b)) => a.receiver.same_channel(&b.receiver),
+            _ => false,
+        }
     }
 
     /// Wait for a value that satisfies the provided condition.
@@ -358,37 +422,20 @@ where
     ///
     pub async fn wait_for(
         &mut self,
-        mut f: impl FnMut(&T) -> bool,
+        f: impl FnMut(&T) -> bool,
     ) -> Result<T, watch::error::RecvError> {
-        self.watcher
-            .wait_for(|d| {
-                let Some(dbr) = d else {
-                    return false;
-                };
-                TryInto::<T>::try_into(dbr.value())
-                    .map(|v| f(&v))
-                    .unwrap_or(false)
-            })
-            .await
-            // Note: Unwrap fine here as we already tried the conversion inside
-            // the predicate and we only passed the event through if it converted
-            .map(|v| {
-                TryInto::<T>::try_into(v.clone().unwrap().value())
-                    .ok()
-                    .unwrap()
-            })
+        with_source!(&mut self.source, s => s.wait_for(f).await)
     }
 }
 
-impl<T> Clone for Watcher<T>
-where
-    T: Clone + for<'a> TryFrom<&'a DbrValue>,
-{
+impl<T> Clone for Watcher<T> {
     fn clone(&self) -> Self {
         Self {
-            watcher: self.watcher.clone(),
+            source: match &self.source {
+                Source::Dbr(s) => Source::Dbr(s.clone()),
+                Source::Snapshot(s) => Source::Snapshot(s.clone()),
+            },
             connection: self.connection.clone(),
-            _phantom: self._phantom,
         }
     }
 }

@@ -61,14 +61,18 @@ To try things by hand, there are `caget`, `camonitor` and `simple-intercom` in `
 
 Things that are easy to get wrong:
 
-- **Strings:** a Rust `String` becomes a `Char` array (a CA long string), but a `Vec<String>`
-  becomes a `String` array, whose items are limited to 39 bytes. `Client::put` sends text as bytes
+- **Strings:** CA clients see a Rust `String` as a `Char` array (a CA long string), but a `Vec<String>`
+  as a `String` array, whose items are limited to 39 bytes. `Client::put` sends text as bytes
   to a `Char` PV and as a string to anything else, see `client/put.rs`.
+- **Bytes:** a `Char` can be `i8`, `u8` or text, and has no sign. Convert straight from the `Value` of
+  a PV to the type that a client asked for, and never by way of a `Char`, see `value/ca.rs`.
 - **Provider updates:** a `Provider` must send the update first and then to `trigger`, because the
   server only reads updates once triggered.
 - **Connection state:** publish the new value before `Connected`, so that `Connected` always means
   that the value is fresh.
-
+- **Embedded support** comes later, with a `no_std` + `alloc` core (roadmap step 3). Using tokio, `std`
+  or CA types privately is fine until then, but keep them out of new public types that applications
+  use, and do not add new dependencies on `std` to `value/`.
 - **Storing a value** must work from code that is not async, so never waits. If the `trigger` channel is
   full then that is fine, as the update is already waiting to be read.
 
