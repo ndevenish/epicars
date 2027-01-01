@@ -235,3 +235,12 @@ async fn values_that_the_application_cannot_load_are_refused() {
     .unwrap();
     assert_eq!(text.load(), "°C");
 }
+
+#[tokio::test]
+async fn a_number_written_to_a_string_pv_is_text() {
+    let mut provider = IntercomProvider::new();
+    let pv = provider.add_pv("STRINGS", vec!["a".to_string()]).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    put(&client, "STRINGS", 2.5).await.unwrap();
+    assert_eq!(pv.load(), ["2.5"]);
+}

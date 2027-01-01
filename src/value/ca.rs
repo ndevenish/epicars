@@ -609,6 +609,13 @@ mod tests {
             if matches!(number, DbrValue::Float(_) | DbrValue::Double(_)) {
                 meta.display.as_mut().unwrap().precision = 3;
             }
+            // The limits of this are unsigned in CA
+            if matches!(number, DbrValue::Char(_)) {
+                let display = meta.display.as_mut().unwrap();
+                (display.limit_low, display.limit_high) = (10.0, 250.0);
+                let control = meta.control.as_mut().unwrap();
+                (control.limit_low, control.limit_high) = (20.0, 200.0);
+            }
             let value = Value::from(&number);
             let snapshot = Snapshot::new(value.clone(), meta.clone());
             for category in [DbrCategory::Graphics, DbrCategory::Control] {
@@ -664,7 +671,7 @@ mod tests {
         });
         let dbr = Dbr::from_snapshot(DbrCategory::Control, &Snapshot::new(1i8, meta)).unwrap();
         let control = dbr.to_snapshot().meta.control.unwrap();
-        assert_eq!((control.limit_low, control.limit_high), (-128.0, 127.0));
+        assert_eq!((control.limit_low, control.limit_high), (0.0, 255.0));
     }
 
     /// `ca_basic_type` is a shortcut for "the type `try_from` would produce", so the two

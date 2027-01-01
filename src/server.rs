@@ -1096,7 +1096,7 @@ mod tests {
 
     use crate::{
         Provider, ServerBuilder, ServerHandle,
-        dbr::{Dbr, DbrType},
+        dbr::{Dbr, DbrType, DbrValue},
         messages::{
             ClearChannel, ClientMessage, ErrorCondition, EventAdd, EventCancel, Message,
             MessageError, MonitorMask, ReadNotify, Write, WriteNotify,
@@ -1502,6 +1502,34 @@ mod tests {
             let dbr = Dbr::from_bytes(update.data_type, 1, &update.data).unwrap();
             assert_eq!(Value::from(f64::try_from(dbr.value()).unwrap()), value);
             assert_eq!(dbr.to_snapshot().meta.display, meta.display);
+        }
+    }
+
+    #[tokio::test]
+    async fn numbers_can_be_read_as_strings() {
+        let mut provider = IntercomProvider::new();
+        let pv = provider.add_pv("TEST", 1.5).unwrap();
+        let server = test_server(provider).await;
+        let mut client = bare_test_client(server.connection_port()).await;
+        client.do_handshake().await.unwrap();
+        let server_id = client.create_channel("TEST", 0).await;
+        let add = EventAdd {
+            data_type: "DBR_TIME_STRING".parse().unwrap(),
+            data_count: 1,
+            server_id,
+            subscription_id: 3,
+            mask: MonitorMask::default(),
+        };
+        client.send(add.into()).await.unwrap();
+        // The initial value is read separately from the updates
+        for expected in ["1.5", "-20"] {
+            let ClientMessage::EventAddResponse(update) = next_message(&mut client).await else {
+                panic!("did not get a subscription response");
+            };
+            assert_eq!(update.status_code, ErrorCondition::Normal);
+            let dbr = Dbr::from_bytes(update.data_type, 1, &update.data).unwrap();
+            assert_eq!(*dbr.value(), DbrValue::String(vec![expected.to_string()]));
+            pv.store(-20.0);
         }
     }
 

@@ -61,13 +61,13 @@ use nom::{
     IResult, Parser,
     bytes::complete::take,
     multi::count,
-    number::complete::{be_f32, be_f64, be_i8, be_i16, be_i32, be_u16, be_u32},
+    number::complete::{be_f32, be_f64, be_i8, be_i16, be_i32, be_u8, be_u16, be_u32},
 };
 use num::{Bounded, NumCast, cast::AsPrimitive, traits::ToBytes};
 use std::{
     cmp,
     convert::TryFrom,
-    fmt::Debug,
+    fmt::{Debug, LowerExp},
     io::{self, Cursor},
     num::NonZeroUsize,
     str::FromStr,
@@ -209,6 +209,10 @@ impl DbrValue {
         })
     }
 
+    /// Convert to another type, if every item can be
+    ///
+    /// Numbers become the shortest text that is still the same number. `Char` is taken to be
+    /// text already, so becomes a single string, and a single string becomes its bytes.
     pub fn convert_to(&self, basic_type: DbrBasicType) -> Result<DbrValue, ErrorCondition> {
         /// Utility function so that we don't have to repeat the map iter conversion
         fn _try_convert_vec<T, U>(from: &[T]) -> Result<Vec<U>, ErrorCondition>
@@ -295,7 +299,12 @@ impl DbrValue {
                     String::from_utf8(val.iter().map(|c| *c as u8).collect())
                         .map_err(|_| ErrorCondition::NoConvert)?,
                 ]),
-                _ => return Err(ErrorCondition::UnavailInServ),
+                DbrValue::Int(val) => DbrValue::String(val.iter().map(number_to_text).collect()),
+                DbrValue::Long(val) => DbrValue::String(val.iter().map(number_to_text).collect()),
+                DbrValue::Float(val) => DbrValue::String(val.iter().map(number_to_text).collect()),
+                DbrValue::Double(val) => DbrValue::String(val.iter().map(number_to_text).collect()),
+                // This should be the name of the choice, which is not known here
+                DbrValue::Enum(_) => return Err(ErrorCondition::UnavailInServ),
             },
             DbrBasicType::Enum => match self {
                 DbrValue::Enum(_val) => self.clone(),
@@ -630,6 +639,16 @@ impl_default_record_type!(Vec<f32>, "aao");
 impl_default_record_type!(Vec<f64>, "aao");
 impl_default_record_type!(Vec<String>, "waveform");
 
+/// Write a number so that it fits in a CA string, where a shortened one would be wrong
+fn number_to_text<T: std::fmt::Display + LowerExp>(number: &T) -> String {
+    let text = number.to_string();
+    if text.len() < MAX_STRING_SIZE {
+        text
+    } else {
+        format!("{number:e}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limits<T: num_traits::Bounded + ToBytes> {
     display_limits: (T, T),
@@ -689,7 +708,8 @@ pub enum DbrGraphics {
     String,
     Char {
         units: String,
-        limits: Limits<i8>,
+        /// These are unsigned in CA, unlike the values in [`DbrValue::Char`]
+        limits: Limits<u8>,
     },
     Int {
         units: String,
@@ -902,7 +922,7 @@ impl DbrGraphics {
             }
             DbrBasicType::Char => {
                 let (data, units) = units(data)?;
-                let (data, limits) = Limits::parse(be_i8, data)?;
+                let (data, limits) = Limits::parse(be_u8, data)?;
                 (data, DbrGraphics::Char { units, limits })
             }
             DbrBasicType::Int => {
@@ -951,7 +971,8 @@ impl DbrGraphics {
 pub enum DbrControl {
     Enum,
     String,
-    Char(i8, i8),
+    /// These are unsigned in CA, unlike the values in [`DbrValue::Char`]
+    Char(u8, u8),
     Int(i16, i16),
     Long(i32, i32),
     Float(f32, f32),
@@ -1000,7 +1021,7 @@ impl DbrControl {
             DbrBasicType::Enum => DbrControl::Enum,
             DbrBasicType::Int => DbrControl::Int(i16::MIN, i16::MAX),
             DbrBasicType::Float => DbrControl::Float(f32::MIN, f32::MAX),
-            DbrBasicType::Char => DbrControl::Char(i8::MIN, i8::MAX),
+            DbrBasicType::Char => DbrControl::Char(u8::MIN, u8::MAX),
             DbrBasicType::Long => DbrControl::Long(i32::MIN, i32::MAX),
             DbrBasicType::Double => DbrControl::Double(f64::MIN, f64::MAX),
         }
@@ -1021,7 +1042,7 @@ impl DbrControl {
             DbrBasicType::String => (data, DbrControl::String),
             DbrBasicType::Enum => (data, DbrControl::Enum),
             DbrBasicType::Char => {
-                let (data, (u, l)) = (be_i8, be_i8).parse(data)?;
+                let (data, (u, l)) = (be_u8, be_u8).parse(data)?;
                 (data, DbrControl::Char(l, u))
             }
             DbrBasicType::Int => {
@@ -1604,6 +1625,37 @@ mod tests {
     }
 
     #[test]
+    fn numbers_convert_to_strings() {
+        let cases: [(DbrValue, &[&str]); 5] = [
+            (vec![7i16, -8].into(), &["7", "-8"]),
+            (i32::MIN.into(), &["-2147483648"]),
+            // The shortest text that reads back as the same number
+            (vec![0.1f32, 2.0].into(), &["0.1", "2"]),
+            (
+                vec![2.5, -0.1, 1e10].into(),
+                &["2.5", "-0.1", "10000000000"],
+            ),
+            // These have hundreds of digits, and would not fit
+            (vec![1e300, -1.5e-300].into(), &["1e300", "-1.5e-300"]),
+        ];
+        for (value, expected) in cases {
+            let text = value.convert_to(DbrBasicType::String).unwrap();
+            let expected = expected.iter().map(|s| s.to_string()).collect();
+            assert_eq!(text, DbrValue::String(expected));
+        }
+
+        // Whatever the number, all of the text is sent
+        for value in [f64::MIN, f64::MAX, f64::MIN_POSITIVE, -5e-324, -1.0 / 3.0e9] {
+            let text = DbrValue::from(value)
+                .convert_to(DbrBasicType::String)
+                .unwrap();
+            let (_, bytes) = text.to_bytes(None);
+            let sent = string_from_fixed_length_bytes(&bytes);
+            assert_eq!(sent.parse::<f64>().unwrap(), value, "{sent}");
+        }
+    }
+
+    #[test]
     fn string_array_counts() {
         let value = DbrValue::String(vec!["one".into(), "two".into(), "three".into()]);
         let (_, all) = value.to_bytes(None);
@@ -1703,6 +1755,7 @@ mod tests {
         ($name:ident, $variant:ident, $typ:ty, [$($precision:ident: $bytes:expr)?], $offsets:expr) => {
             #[test]
             fn $name() {
+                // `Char` has unsigned limits, but signed values with the same bytes
                 let number = |n: i8| (n as $typ).to_be_bytes();
                 let status = Status {
                     status: 3,
@@ -1711,14 +1764,14 @@ mod tests {
                 let graphics = DbrGraphics::$variant {
                     units: "degrees".to_string(),
                     limits: Limits {
-                        display_limits: (-10 as $typ, 10 as $typ),
-                        alarm_limits: (-8 as $typ, 8 as $typ),
-                        warning_limits: (-6 as $typ, 6 as $typ),
+                        display_limits: (-10i8 as $typ, 10 as $typ),
+                        alarm_limits: (-8i8 as $typ, 8 as $typ),
+                        warning_limits: (-6i8 as $typ, 6 as $typ),
                     },
                     $($precision: 4,)?
                 };
-                let control = DbrControl::$variant(-9 as $typ, 9 as $typ);
-                let value = DbrValue::$variant(vec![1 as $typ, 2 as $typ]);
+                let control = DbrControl::$variant(-9i8 as $typ, 9 as $typ);
+                let value = DbrValue::$variant(vec![1i8 as _, 2i8 as _]);
 
                 let mut gr = vec![0, 3, 0, 2];
                 $(gr.extend::<[u8; 4]>($bytes);)?
@@ -1753,7 +1806,7 @@ mod tests {
             }
         };
     }
-    test_numeric_layout!(char_metadata_layout, Char, i8, [], [19, 21]);
+    test_numeric_layout!(char_metadata_layout, Char, u8, [], [19, 21]);
     test_numeric_layout!(int_metadata_layout, Int, i16, [], [24, 28]);
     test_numeric_layout!(long_metadata_layout, Long, i32, [], [36, 44]);
     test_numeric_layout!(float_metadata_layout, Float, f32, [precision: [0, 4, 0, 0]], [40, 48]);
@@ -1785,9 +1838,13 @@ mod tests {
                 DbrValue::Char(vec![1, 2]),
                 DbrGraphics::Char {
                     units: units.clone(),
-                    limits: limits(),
+                    limits: Limits {
+                        display_limits: (1, 250),
+                        alarm_limits: (2, 240),
+                        warning_limits: (3, 230),
+                    },
                 },
-                DbrControl::Char(-9, 9),
+                DbrControl::Char(4, 220),
             ),
             (
                 DbrValue::Int(vec![1, 2]),
@@ -1902,6 +1959,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// CA's `Char` is unsigned, although the values are kept as `i8`
+    #[test]
+    fn default_char_limits_are_unsigned() {
+        let kind = DbrType::new(DbrBasicType::Char, DbrCategory::Control);
+        let dbr = Dbr::Basic(1i8.into()).convert_to(kind).unwrap();
+        let (_, bytes) = dbr.to_bytes(None);
+        // After the status and units: upper and lower display, upper alarm, upper and lower
+        // warning, lower alarm, then upper and lower control
+        assert_eq!(bytes[12..20], [255, 0, 255, 255, 0, 0, 255, 0]);
     }
 
     #[test]
