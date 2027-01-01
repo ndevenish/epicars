@@ -21,7 +21,7 @@ use crate::{
     messages::{self, ErrorCondition, MonitorMask},
     providers::SubscriberId,
     value::{
-        Scalar, Snapshot, Value,
+        FromSnapshot, Scalar, Snapshot, Value,
         meta::{Meta, TimeStamp},
     },
 };
@@ -287,8 +287,27 @@ where
         }
     }
     /// Follow the latest value, whether from a client or the application
-    pub fn watch(&self) -> Watcher<T, Snapshot> {
-        Watcher::new(self.pv.lock().unwrap().watcher.subscribe())
+    pub fn watch(&self) -> Watcher<T> {
+        self.watch_as()
+    }
+    /// Follow the latest value as another type, such as to get its metadata
+    ///
+    /// This can be a [`Snapshot`], [`Meta`], [`Value`], or your own type, see [`FromSnapshot`].
+    /// Whichever it is, every new value counts as a change.
+    ///
+    /// ```
+    /// use epicars::{providers::IntercomProvider, value::Snapshot};
+    ///
+    /// let mut provider = IntercomProvider::new();
+    /// let temperature = provider.add_pv("TEMPERATURE", 20.5).unwrap();
+    /// let watcher = temperature.watch_as::<Snapshot>();
+    ///
+    /// let latest = watcher.borrow().unwrap();
+    /// assert_eq!(latest.value, 20.5.into());
+    /// assert!(latest.meta.timestamp.is_some());
+    /// ```
+    pub fn watch_as<U: FromSnapshot>(&self) -> Watcher<U> {
+        Watcher::from_snapshots(self.pv.lock().unwrap().watcher.subscribe())
     }
 }
 

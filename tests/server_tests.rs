@@ -27,6 +27,55 @@ fn local_watcher_starts_with_latest_store_without_receivers() {
     }
 }
 
+/// A watcher has the same type wherever it came from, and can also give the metadata
+#[tokio::test]
+async fn watchers_do_not_depend_on_the_source() {
+    use epicars::client::{Watcher, WatcherError};
+    use epicars::value::{FromSnapshot, Snapshot, Value, meta::Meta};
+
+    struct Stamped(i32, bool);
+    impl FromSnapshot for Stamped {
+        fn from_snapshot(snapshot: &Snapshot) -> Option<Stamped> {
+            let value = i32::from_snapshot(snapshot)?;
+            Some(Stamped(value, snapshot.meta.timestamp.is_some()))
+        }
+    }
+
+    let mut provider = IntercomProvider::new();
+    let pv = provider.add_pv("A", 1i32).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    let limit = Duration::from_secs(2);
+
+    let values = pv.watch_as::<Value>();
+    let metas = pv.watch_as::<Meta>();
+    let snapshots = pv.watch_as::<Snapshot>();
+    let stamped = pv.watch_as::<Stamped>();
+    let wrong = pv.watch_as::<String>();
+    let mut watchers: [Watcher<i32>; 2] = [pv.watch(), client.watch("A")];
+    let mut remote_value: Watcher<Value> = client.watch("A");
+    assert!(!watchers[0].same_channel(&watchers[1]));
+    assert!(watchers[0].same_channel(&watchers[0].clone()));
+
+    pv.store(2);
+    for watcher in &mut watchers {
+        let found = tokio::time::timeout(limit, watcher.wait_for(|v| *v == 2)).await;
+        assert_eq!(found.unwrap().unwrap(), 2);
+        assert_eq!(watcher.borrow_and_update().unwrap(), 2);
+        assert!(!watcher.has_changed().unwrap());
+    }
+    // CA does not say whether this is a single number or an array of one
+    let found = remote_value.wait_for(|v| *v == Value::from(vec![2i32]));
+    tokio::time::timeout(limit, found).await.unwrap().unwrap();
+
+    let snapshot = snapshots.borrow().unwrap();
+    assert_eq!(snapshot.value, Value::from(2i32));
+    assert!(snapshot.meta.timestamp.is_some());
+    assert_eq!(values.borrow().unwrap(), snapshot.value);
+    assert_eq!(metas.borrow().unwrap(), snapshot.meta);
+    assert!(matches!(stamped.borrow(), Ok(Stamped(2, true))));
+    assert!(matches!(wrong.borrow(), Err(WatcherError::NoConvert(s)) if *s == snapshot));
+}
+
 #[tokio::test]
 async fn test_events() {
     let _ = tracing_subscriber::fmt()

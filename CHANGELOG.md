@@ -14,8 +14,8 @@ version can have breaking changes.
 - **If you use your own type for a PV:** implement `From<YourType> for Value` and
   `TryFrom<&Value> for YourType`, instead of the same for `DbrValue`. `DefaultEpicsClass` is gone. To
   choose a record type, use `PVBuilder::class_name`.
-- `Intercom::watch` returns a `Watcher<T, Snapshot>` instead of a `Watcher<T>`. This only matters if you
-  name the type.
+- `WatcherError::NoConvert` contains a `Snapshot` instead of a `Dbr`, and `Watcher::new` is now private,
+  so that a `Watcher` does not depend on the protocol.
 - Reading a `Char` PV as a larger type gives 0 to 255, such as with `client.get::<i32>`, because CA's
   `Char` is unsigned. It was -128 to 127. Reading it as `i8` has not changed.
 - Writing several numbers to a PV with a single number is now refused. It kept all of them, and the
@@ -28,6 +28,9 @@ version can have breaking changes.
 - PVs can be `u8`, `u16`, `u32`, `i64` or `u64`, or arrays of these or of `bool`. CA does not have
   these types, so clients see the same as from an IOC: `Char` for `u8`, `Long` for `u16`, and `Double`
   for the rest. Reading a 64-bit number as a string gives all of its digits.
+- `Intercom::watch_as`, to follow a PV as a `Snapshot` with its alarm and timestamp, as only the `Meta`
+  or `Value`, or as your own type by implementing `FromSnapshot`. Values from a `Client` do not have
+  their metadata yet.
 - The `value` module, with types that can also represent PVA data.
 - The `ca` feature, which is on by default and has everything except `value` and `utils`, and the
   `pva` feature, which does not do anything useful yet.

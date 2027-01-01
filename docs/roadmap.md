@@ -38,7 +38,7 @@ Known gaps in metadata, addressed by 1A.5 to 1A.7, 2A, 3.7c and 6.3:
 
 - Every PV reports "no alarm", and an application has no way to set one.
 - Units, precision and limits cannot be set, so clients get blanks and the full range of the type.
-- `Watcher` and `Subscription` give only the value, not its alarm or timestamp.
+- From a `Client`, `Watcher` and `Subscription` give only the value, not its alarm or timestamp.
 - The server ignores the event mask, so every subscriber gets every update.
 
 ## Working rules
@@ -143,7 +143,9 @@ Still to do:
   - Convert to the type that a client asked for directly from the `Value`, as a `Char` could be `i8`,
     `u8` or text.
   - Text has nowhere to put its padding, so `Snapshot` has a private minimum length for CA.
-  - `Watcher` is generic over what it receives, until 6.3 makes that always a `Snapshot`.
+  - `Watcher<T>` is for applications, so does not say which protocol it is from. Privately, it receives
+    either a `Dbr` or a `Snapshot`, until 6.3 makes that always a `Snapshot`. `FromSnapshot` is what an
+    application can ask for, such as `watch_as::<Meta>()`.
 - [ ] **2.6 Arrays of unions, and of variant unions**, which `Value` and `Field` do not have. We refuse
   the type of a PV that has one, but EPICS base allows them. Add these before 0.3.0, as new variants
   would break any `match` on these types.
@@ -344,7 +346,10 @@ Settle 3.7c along with 3.7, as it affects the same interface. (3.7a and 3.7b are
 - [ ] **3.7c Say what changed in each update**: any of value, alarm and property (metadata). This
   goes in `Update` and not in `Snapshot`, as it means nothing for a read. CA
   compares this with the subscriber's event mask, and PVA uses it to mark the changed fields
-  (PVA plan 2.9 marks all of them). An IOC sends the following, which we should match:
+  (PVA plan 2.9 marks all of them). Applications can also ask for it, as a `Watcher<Update>` or a
+  `Subscription<Update>`. `FromSnapshot` can get a `from_update` method for this, with a default that
+  uses only the snapshot. A watcher skips values, so combine the changes since it last looked.
+  An IOC sends the following, which we should match:
 
   | Change | Subscribers notified |
   |---|---|
@@ -450,9 +455,11 @@ The CA client moves first, so that the PVA client is written once, in the final 
   appeared (1.11), but not the repeater, which only makes sense with an operating system.
 - [ ] **6.3 Make `Watcher` and `Subscription` protocol-neutral**, holding a neutral value with
   its metadata. Let applications read the alarm, timestamp and metadata, which `Watcher` and
-  `Subscription` discard today. Subscribe to alarm changes as well as values, and fetch the
-  metadata on connecting, as CA value updates do not include it. Make `put` take a neutral value
-  in place of `PutValue`, including from references (`&i32`, `&Vec<f64>`) as it does now, and
+  `Subscription` discard today: `T` can be anything with `FromSnapshot`, as `Intercom::watch_as`
+  already allows, so `client.watch::<Snapshot>` and `::<Meta>` work. Subscribe to alarm changes as
+  well as values, and fetch the metadata on connecting, as CA value updates do not include it.
+  Decide whether one item from CA is a scalar, as `client.watch::<Value>` now gives an array
+  of one. Make `put` take a neutral value in place of `PutValue`, including from references (`&i32`, `&Vec<f64>`) as it does now, and
   keep the CA rule that text goes to a `Char` PV as bytes and to anything else as a string.
   *Done when* a watcher sees an alarm change without a new value, the desktop client
   runs on 6.1 to 6.3 and every step 1 test still passes.

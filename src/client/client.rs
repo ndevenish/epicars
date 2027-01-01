@@ -2239,7 +2239,7 @@ impl Client {
     /// Request a Watcher for a specific PV, by name
     ///
     /// [`Watcher`] is a wrapper for [`tokio::sync::watch::Receiver`],
-    /// that converts the returned DBR to a specific basic type.
+    /// that converts each value to the type that you choose.
     ///
     /// Although this returns immediately, the reading methods
     /// ([`Watcher::borrow`] and [`Watcher::borrow_and_update`]) will
@@ -2253,7 +2253,7 @@ impl Client {
     /// [`Uninitialised`]: crate::client::WatcherError::Uninitialised
     pub fn watch<T>(&self, name: &str) -> Watcher<T>
     where
-        T: Clone + for<'a> TryFrom<&'a DbrValue>,
+        T: for<'a> TryFrom<&'a DbrValue>,
     {
         let (receiver, connection) = self.subscriptions.lock().unwrap().get(name).watch();
         let _ = self
@@ -2265,7 +2265,7 @@ impl Client {
                 length: 0,
                 monitor: MonitorMask::VALUE,
             }));
-        Watcher::with_connection(receiver, connection)
+        Watcher::from_dbrs(receiver, connection)
     }
 }
 

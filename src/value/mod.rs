@@ -42,7 +42,7 @@ pub mod ca;
 pub mod meta;
 mod snapshot;
 
-pub use snapshot::Snapshot;
+pub use snapshot::{FromSnapshot, Snapshot};
 
 /// The twelve primitive types a [`Scalar`] or [`ScalarArray`] can hold.
 ///

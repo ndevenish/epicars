@@ -52,3 +52,59 @@ impl Snapshot {
         Snapshot::new(value, Meta::timestamped(TimeStamp::now()))
     }
 }
+
+/// Something that an application can get from a [`Snapshot`]
+///
+/// Everything that converts from a [`Value`] has this already, and uses only the value. There is also
+/// the [`Value`] itself, its [`Meta`], and the whole [`Snapshot`]. Implement it for your own type if
+/// that needs both the value and its metadata:
+///
+/// ```
+/// use epicars::value::{FromSnapshot, Snapshot, meta::TimeStamp};
+///
+/// struct Reading {
+///     value: f64,
+///     when: Option<TimeStamp>,
+/// }
+///
+/// impl FromSnapshot for Reading {
+///     fn from_snapshot(snapshot: &Snapshot) -> Option<Reading> {
+///         Some(Reading {
+///             value: f64::from_snapshot(snapshot)?,
+///             when: snapshot.meta.timestamp,
+///         })
+///     }
+/// }
+///
+/// let reading = Reading::from_snapshot(&Snapshot::now(1.5)).unwrap();
+/// assert_eq!(reading.value, 1.5);
+/// assert!(reading.when.is_some());
+/// ```
+pub trait FromSnapshot: Sized {
+    /// Convert the snapshot, or return `None` if its value is the wrong type
+    fn from_snapshot(snapshot: &Snapshot) -> Option<Self>;
+}
+
+impl<T: for<'a> TryFrom<&'a Value>> FromSnapshot for T {
+    fn from_snapshot(snapshot: &Snapshot) -> Option<T> {
+        T::try_from(&snapshot.value).ok()
+    }
+}
+
+impl FromSnapshot for Value {
+    fn from_snapshot(snapshot: &Snapshot) -> Option<Value> {
+        Some(snapshot.value.clone())
+    }
+}
+
+impl FromSnapshot for Meta {
+    fn from_snapshot(snapshot: &Snapshot) -> Option<Meta> {
+        Some(snapshot.meta.clone())
+    }
+}
+
+impl FromSnapshot for Snapshot {
+    fn from_snapshot(snapshot: &Snapshot) -> Option<Snapshot> {
+        Some(snapshot.clone())
+    }
+}
