@@ -273,7 +273,7 @@ Items:
 Left for later:
 
 - **Acting on writes from clients.** `subscribe()` also reports the application's own stores, and
-  nothing can refuse a write. Devices will want both, but this belongs in `Intercom`, so that it also
+  nothing can refuse a write, or say later that it has finished. Devices will want both, but this belongs in `Intercom`, so that it also
   works without the macro. Decide it with 3.7, which changes how writes reach a provider.
 - **Using the same struct as a client**, to connect to a remote device. This needs step 6.
 
@@ -332,6 +332,12 @@ against the tests and memory measurements.
   Decide how to expose this stable schema, for example `describe() -> PvDescriptor`,
   and how to distinguish alarm, value and property changes for protocol filters.
   Move padding into the neutral layer and measure copies for scalars and waveforms.
+
+  Decide how an application acts on a client's write, both here and in the built-in provider:
+  refuse it, tell it apart from the application's own stores, and say later that it has finished,
+  such as when a motor stops moving. `write` above returns immediately, so cannot do the last of
+  these. CA's `WRITE_NOTIFY` and PVA's put both wait for the answer, and other requests on the same
+  circuit must carry on meanwhile. Settle this now, as changing it later breaks every provider.
 
   Type conversion moves into the CA server. `Default`, `MonitorMask`, `SubscriberId` and the
   trigger channel all go. This breaks existing `Provider` implementations, so note it in the
