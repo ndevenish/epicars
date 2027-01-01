@@ -1,4 +1,6 @@
 //! What the client sends when it writes, which depends on the type of the PV
+#![cfg(feature = "ca")]
+
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -10,6 +12,7 @@ use epicars::{
     dbr::{Dbr, DbrType, DbrValue},
     providers::{Access, ErrorCondition, IntercomProvider, MonitorMask, SubscriberId},
     utils::connected_client_server,
+    value::Snapshot,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -41,7 +44,7 @@ impl Provider for Recorder {
         data_count: usize,
         mask: MonitorMask,
         trigger: mpsc::Sender<String>,
-    ) -> Result<(SubscriberId, broadcast::Receiver<Dbr>), ErrorCondition> {
+    ) -> Result<(SubscriberId, broadcast::Receiver<Snapshot>), ErrorCondition> {
         self.inner
             .monitor_value(pv_name, data_type, data_count, mask, trigger)
     }

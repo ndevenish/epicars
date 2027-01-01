@@ -74,7 +74,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::messages::ErrorCondition;
+use crate::{
+    messages::ErrorCondition,
+    value::meta::{Control, Display},
+};
 
 // Constants from EPICS
 pub(crate) const MAX_STRING_SIZE: usize = 40;
@@ -739,6 +742,89 @@ impl DbrGraphics {
             },
         }
     }
+    /// The part of this that does not depend on the protocol, for numbers
+    ///
+    /// This leaves out the alarm and warning limits, and the choices of an enum, as
+    /// [`Display`] does not have them yet.
+    pub(crate) fn to_display(&self) -> Option<Display> {
+        fn display<T: Bounded + ToBytes + AsPrimitive<f64>>(
+            units: &str,
+            limits: &Limits<T>,
+            precision: i16,
+        ) -> Option<Display> {
+            Some(Display {
+                limit_low: limits.display_limits.0.as_(),
+                limit_high: limits.display_limits.1.as_(),
+                units: units.to_string(),
+                precision: precision.into(),
+                ..Default::default()
+            })
+        }
+        match self {
+            DbrGraphics::Enum { .. } | DbrGraphics::String => None,
+            DbrGraphics::Char { units, limits } => display(units, limits, 0),
+            DbrGraphics::Int { units, limits } => display(units, limits, 0),
+            DbrGraphics::Long { units, limits } => display(units, limits, 0),
+            DbrGraphics::Float {
+                units,
+                limits,
+                precision,
+            } => display(units, limits, *precision),
+            DbrGraphics::Double {
+                units,
+                limits,
+                precision,
+            } => display(units, limits, *precision),
+        }
+    }
+
+    /// The reverse of [`DbrGraphics::to_display`], with defaults for anything it leaves out
+    ///
+    /// Limits that do not fit in the type become the nearest that do.
+    pub(crate) fn from_display(kind: DbrBasicType, display: &Display) -> Self {
+        fn limits<T>(display: &Display) -> Limits<T>
+        where
+            T: Bounded + ToBytes + Copy + 'static,
+            f64: AsPrimitive<T>,
+        {
+            let mut limits = Limits::default();
+            if display.has_limits() {
+                limits.display_limits = (display.limit_low.as_(), display.limit_high.as_());
+            }
+            limits
+        }
+        let units = display.units.clone();
+        let precision = display
+            .precision
+            .clamp(i16::MIN.into(), i16::MAX.into())
+            .as_();
+        match kind {
+            DbrBasicType::String | DbrBasicType::Enum => Self::default_for(kind),
+            DbrBasicType::Char => DbrGraphics::Char {
+                units,
+                limits: limits(display),
+            },
+            DbrBasicType::Int => DbrGraphics::Int {
+                units,
+                limits: limits(display),
+            },
+            DbrBasicType::Long => DbrGraphics::Long {
+                units,
+                limits: limits(display),
+            },
+            DbrBasicType::Float => DbrGraphics::Float {
+                units,
+                limits: limits(display),
+                precision,
+            },
+            DbrBasicType::Double => DbrGraphics::Double {
+                units,
+                limits: limits(display),
+                precision,
+            },
+        }
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         match self {
             DbrGraphics::Enum { choices } => {
@@ -873,6 +959,41 @@ pub enum DbrControl {
 }
 
 impl DbrControl {
+    /// The limits in a form that does not depend on the protocol, for numbers
+    pub(crate) fn to_control(&self) -> Option<Control> {
+        let (limit_low, limit_high) = match *self {
+            DbrControl::Enum | DbrControl::String => return None,
+            DbrControl::Char(l, u) => (l.into(), u.into()),
+            DbrControl::Int(l, u) => (l.into(), u.into()),
+            DbrControl::Long(l, u) => (l.into(), u.into()),
+            DbrControl::Float(l, u) => (l.into(), u.into()),
+            DbrControl::Double(l, u) => (l, u),
+        };
+        Some(Control {
+            limit_low,
+            limit_high,
+            ..Default::default()
+        })
+    }
+
+    /// The reverse of [`DbrControl::to_control`], with the defaults if no limits are set
+    ///
+    /// Limits that do not fit in the type become the nearest that do.
+    pub(crate) fn from_control(kind: DbrBasicType, control: &Control) -> Self {
+        if !control.has_limits() {
+            return Self::default_for(kind);
+        }
+        let (l, u) = (control.limit_low, control.limit_high);
+        match kind {
+            DbrBasicType::String | DbrBasicType::Enum => Self::default_for(kind),
+            DbrBasicType::Char => DbrControl::Char(l.as_(), u.as_()),
+            DbrBasicType::Int => DbrControl::Int(l.as_(), u.as_()),
+            DbrBasicType::Long => DbrControl::Long(l.as_(), u.as_()),
+            DbrBasicType::Float => DbrControl::Float(l.as_(), u.as_()),
+            DbrBasicType::Double => DbrControl::Double(l, u),
+        }
+    }
+
     fn default_for(kind: DbrBasicType) -> Self {
         match kind {
             DbrBasicType::String => DbrControl::String,

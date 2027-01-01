@@ -120,6 +120,8 @@ What this doesn't do (yet):
 - Work at all without tokio. There are ambitions to make this flexible over
   async runtime, specifically [Embassy] for embedded usage, but the only evidence
   of this so far is lightly in some of the design decisions.
+- Speak PVAccess. The types that both protocols will share, and part of the wire format, are
+  there, but there is not yet a server or client.
 
 Plans for embedded usage and for PVAccess are in the [roadmap](docs/roadmap.md). See the
 [changelog](CHANGELOG.md) for what to change when upgrading from 0.1.

@@ -3,6 +3,21 @@
 This lists the changes that matter to users of the crate, by version. Until 1.0, any `0.x.0`
 version can have breaking changes.
 
+## 0.3.0 (unreleased)
+
+### Breaking changes
+
+- **If you implement `Provider`:** `monitor_value` now returns updates as `Snapshot` instead of `Dbr`,
+  so that they do not depend on the protocol. For a number, send `Snapshot::now(number)` instead of
+  `Dbr::Basic(number.into())`. If you already have a `Dbr`, then use `dbr.to_snapshot()`. This loses
+  alarm and warning limits, and the choices of an enum. More of this trait will change before the release.
+
+### Added
+
+- The `value` module, with types that can also represent PVA data.
+- The `ca` feature, which is on by default and has everything except `value` and `utils`, and the
+  `pva` feature, which does not do anything useful yet.
+
 ## 0.2.1 (2026-12-31)
 
 ### Fixed
