@@ -62,23 +62,23 @@ impl Snapshot {
 /// ```
 /// use epicars::value::{FromSnapshot, Snapshot, meta::TimeStamp};
 ///
-/// struct Reading {
-///     value: f64,
+/// struct Temperature {
+///     celsius: f64,
 ///     when: Option<TimeStamp>,
 /// }
 ///
-/// impl FromSnapshot for Reading {
-///     fn from_snapshot(snapshot: &Snapshot) -> Option<Reading> {
-///         Some(Reading {
-///             value: f64::from_snapshot(snapshot)?,
+/// impl FromSnapshot for Temperature {
+///     fn from_snapshot(snapshot: &Snapshot) -> Option<Temperature> {
+///         Some(Temperature {
+///             celsius: f64::from_snapshot(snapshot)?,
 ///             when: snapshot.meta.timestamp,
 ///         })
 ///     }
 /// }
 ///
-/// let reading = Reading::from_snapshot(&Snapshot::now(1.5)).unwrap();
-/// assert_eq!(reading.value, 1.5);
-/// assert!(reading.when.is_some());
+/// let temperature = Temperature::from_snapshot(&Snapshot::now(1.5)).unwrap();
+/// assert_eq!(temperature.celsius, 1.5);
+/// assert!(temperature.when.is_some());
 /// ```
 pub trait FromSnapshot: Sized {
     /// Convert the snapshot, or return `None` if its value is the wrong type
