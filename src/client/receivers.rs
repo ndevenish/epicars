@@ -188,9 +188,6 @@ where
 ///
 /// Losing the connection does not count as a change, and the last value can still be read.
 /// Use [`Watcher::is_connected`] or [`Watcher::connection`] to find out whether it is live.
-///
-/// This is the same type wherever the value comes from: [`Client::watch`](crate::Client::watch), or
-/// [`Intercom::watch`](crate::providers::intercom::Intercom::watch) for a PV in this program.
 pub struct Watcher<T> {
     source: Source<T>,
     connection: ConnectionWatcher,
