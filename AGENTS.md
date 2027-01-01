@@ -70,7 +70,9 @@ Things that are easy to get wrong:
   server only reads updates once triggered.
 - **Connection state:** publish the new value before `Connected`, so that `Connected` always means
   that the value is fresh.
-
+- **Embedded support** comes later, with a `no_std` + `alloc` core (roadmap step 3). Using tokio, `std`
+  or CA types privately is fine until then, but keep them out of new public types that applications
+  use, and do not add new dependencies on `std` to `value/`.
 - **Storing a value** must work from code that is not async, so never waits. If the `trigger` channel is
   full then that is fine, as the update is already waiting to be read.
 
