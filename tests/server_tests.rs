@@ -281,3 +281,70 @@ async fn prefixed_monitor_receives_updates_after_initial_read() {
         .unwrap();
     assert_eq!(update, 1);
 }
+
+/// The padding is only for CA, as the text itself does not have any
+#[tokio::test]
+async fn text_updates_are_padded_for_clients() {
+    use epicars::value::Value;
+
+    let mut provider = IntercomProvider::new();
+    let pv = provider
+        .build_pv("TEXT", "start".to_string())
+        .minimum_length(10)
+        .build()
+        .unwrap();
+    let watcher = pv.watch();
+    let mut local = pv.subscribe();
+    let (client, _server) = connected_client_server(provider).await;
+    let mut updates = client.subscribe::<Vec<i8>>("TEXT");
+    let limit = Duration::from_secs(2);
+    for text in ["start", "new", "longer than ten", "short"] {
+        pv.store(text.to_string());
+        assert_eq!(watcher.borrow().unwrap(), text);
+        assert_eq!(local.recv().await.ok().unwrap(), text);
+    }
+    // The last of these, whether or not the first ones were seen
+    let last = tokio::time::timeout(limit, async {
+        loop {
+            let bytes = updates.recv().await.unwrap();
+            if bytes.starts_with(&b"short".map(|b| b as i8)) {
+                return bytes;
+            }
+        }
+    });
+    let bytes = last.await.expect("no update");
+    assert_eq!(bytes.len(), "longer than ten".len());
+    assert!(bytes[5..].iter().all(|b| *b == 0));
+    assert_eq!(client.get::<Vec<i8>>("TEXT").await.unwrap(), bytes);
+    assert_eq!(Value::from(pv.load()), Value::from("short"));
+}
+
+/// An application can use its own types, and only accept what it can load
+#[tokio::test]
+async fn application_types() {
+    use epicars::value::Value;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Percent(f64);
+    impl From<Percent> for Value {
+        fn from(value: Percent) -> Value {
+            value.0.into()
+        }
+    }
+    impl TryFrom<&Value> for Percent {
+        type Error = ();
+        fn try_from(value: &Value) -> Result<Percent, ()> {
+            let number = f64::try_from(value).map_err(|_| ())?;
+            let valid = (0.0..=100.0).contains(&number);
+            valid.then_some(Percent(number)).ok_or(())
+        }
+    }
+
+    let mut provider = IntercomProvider::new();
+    let pv = provider.add_pv("POWER", Percent(50.0)).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+    client.put("POWER", 75i32).await.unwrap();
+    assert_eq!(pv.load(), Percent(75.0));
+    assert!(client.put("POWER", 101i32).await.is_err());
+    assert_eq!(pv.load(), Percent(75.0));
+}

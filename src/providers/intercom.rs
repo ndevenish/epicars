@@ -17,30 +17,19 @@ use tracing::{debug, error};
 use crate::{
     Provider,
     client::Watcher,
-    dbr::{DBR_CLASS_NAME, Dbr, DbrType, DbrValue, DefaultEpicsClass, Status},
+    dbr::{DBR_CLASS_NAME, Dbr, DbrCategory, DbrType, DbrValue},
     messages::{self, ErrorCondition, MonitorMask},
     providers::SubscriberId,
     value::{
-        Snapshot, Value,
+        Scalar, Snapshot, Value,
         meta::{Meta, TimeStamp},
     },
 };
 
-/// The stored value as a CA type
-///
-/// This cannot fail for the value of a [`PV`], as they all come from a [`DbrValue`].
-fn value_as_dbr(value: &Value) -> DbrValue {
-    DbrValue::try_from(value).expect("Provider logic should ensure this conversion never fails")
-}
-
 /// Construct a PV by setting up multiple aspects before adding it
 ///
 /// Get one from [`IntercomProvider::build_pv`].
-pub struct PVBuilder<'a, T>
-where
-    T: TryFrom<DbrValue> + Clone,
-    DbrValue: From<T>,
-{
+pub struct PVBuilder<'a, T> {
     name: String,
     value: T,
     read_only: bool,
@@ -52,8 +41,7 @@ where
 
 impl<'a, T> PVBuilder<'a, T>
 where
-    T: TryFrom<DbrValue> + for<'b> TryFrom<&'b DbrValue> + Clone + DefaultEpicsClass,
-    DbrValue: From<T>,
+    T: Into<Value> + for<'b> TryFrom<&'b Value> + Clone,
 {
     /// Start from the default settings. This is the same as [`IntercomProvider::build_pv`]
     pub fn new(provider: &'a mut IntercomProvider, name: &str, initial_value: T) -> Self {
@@ -90,7 +78,8 @@ where
     /// Send at least this many items to clients, by padding shorter values
     ///
     /// Clients can take the length when they connect as the most that there will ever be, so use
-    /// this for arrays and strings that can grow. Storing something longer increases it.
+    /// this for arrays and strings that can grow. Storing something longer increases it. This does
+    /// nothing for a single number.
     pub fn minimum_length(mut self, length: usize) -> Self {
         self.minimum_length = Some(length);
         self
@@ -99,18 +88,14 @@ where
     pub fn build(self) -> Result<Intercom<T>, PVAlreadyExists> {
         let pv = PV {
             name: self.name,
-            // By way of the CA type, which decides that a String is a Char array
-            value: DbrValue::from(self.value).into(),
+            value: self.value.into(),
             minimum_length: self.minimum_length,
-            is_text: T::is_text(),
             can_load: |value| T::try_from(value).is_ok(),
-            epics_record_type: self
-                .class_name
-                .or(T::get_default_record_type().map(|v| v.to_string())),
+            epics_record_type: self.class_name,
             ..Default::default()
         };
         // Set the initial value on the watcher
-        let _ = pv.watcher.send_replace(Some(pv.load_for_ca(None)));
+        let _ = pv.watcher.send_replace(Some(pv.load_snapshot()));
         self.provider
             .register_pv(Arc::new(Mutex::new(pv)), self.read_only, self.automatic_rbv)
     }
@@ -124,25 +109,24 @@ struct PV {
     /// Minimum array length. If set, at least this many array items will
     /// be sent to subscribers, and if a longer value is assigned then this
     /// minimum length will be increased. If None, then only the current
-    /// array length items will be sent.
+    /// array length items will be sent. For text, this is the number of
+    /// bytes, and only applies to CA. It does nothing for a single number.
     minimum_length: Option<usize>,
-    /// Whether the value is text kept as a Char array, instead of numbers
-    is_text: bool,
     /// Whether the application could load this value as the type that it chose
-    can_load: fn(&DbrValue) -> bool,
+    can_load: fn(&Value) -> bool,
     /// The last time this value was written
     timestamp: SystemTime,
     /// Channel to send updates to any interested listeners
     sender: broadcast::Sender<Snapshot>,
     /// Watch channel to send updates to listeners.
     ///
-    /// This doesn't need to be Option<Dbr>, because we will always have
+    /// This doesn't need to be Option<Snapshot>, because we will always have
     /// the initial value - but currently this lets us share behaviour with
     /// client::receivers::Watcher; possible rework later.
-    watcher: watch::Sender<Option<Dbr>>,
+    watcher: watch::Sender<Option<Snapshot>>,
     /// Trigger channel, to notify the server there is a new broadcast available
     triggers: HashMap<SubscriberId, mpsc::Sender<String>>,
-    /// The EPICS record type, for CLASS_NAME responses
+    /// The EPICS record type for CLASS_NAME responses, if not the default for the value
     epics_record_type: Option<String>,
 }
 
@@ -157,88 +141,71 @@ struct PVEntry {
 }
 
 impl PV {
-    pub fn load(&self) -> DbrValue {
-        value_as_dbr(&self.value)
-    }
-
-    /// The value, padded to the minimum length for any protocol
-    fn load_padded(&self) -> DbrValue {
-        let mut value = self.load();
-        if let Some(size) = self.minimum_length
-            && value.get_count() < size
-        {
-            let _ = value.resize(size);
-        }
-        value
-    }
-
     /// Load the value and its metadata, to send to subscribers of any protocol
     pub fn load_snapshot(&self) -> Snapshot {
-        Snapshot::new(
-            self.load_padded(),
+        let mut snapshot = Snapshot::new(
+            self.value.clone(),
             Meta::timestamped(TimeStamp::from(self.timestamp)),
-        )
+        );
+        if let Some(length) = self.minimum_length {
+            if let Value::ScalarArray(array) = &mut snapshot.value {
+                array.pad(length);
+            }
+            snapshot.ca_text_length = length;
+        }
+        snapshot
     }
 
-    /// Load the value to a Dbr ready to send to an CA client
+    /// Load the value to a Dbr ready to send to a CA client
     ///
-    /// This includes adjustments for minimum size, and encoding (e.g.
-    /// sending a string as a Char array instead of restricting to 40-chars)
-    pub fn load_for_ca(&self, requested_type: Option<DbrType>) -> Dbr {
+    /// Without a requested type, this is the one that clients are told when they connect.
+    pub fn load_for_ca(&self, requested_type: Option<DbrType>) -> Result<Dbr, ErrorCondition> {
         if requested_type == Some(DBR_CLASS_NAME) {
-            return Dbr::ClassName(DbrValue::String(vec![
-                self.epics_record_type
-                    .clone()
-                    .unwrap_or_else(|| self.load().get_default_record_type()),
-            ]));
+            let record_type = self.epics_record_type.as_deref();
+            let record_type = record_type.unwrap_or_else(|| self.value.default_record_type());
+            return Ok(Dbr::ClassName(DbrValue::String(vec![
+                record_type.to_string(),
+            ])));
         }
-        Dbr::Time {
-            status: Status::default(),
-            timestamp: self.timestamp,
-            value: self.load_padded(),
-        }
-    }
-    /// Store a value from the CA protocol to the PV
-    ///
-    /// In this case, there are special behaviour like e.g. parsing
-    /// numbers out of string data type, unless this PV is text
-    fn store_from_ca(&mut self, value: &DbrValue) -> Result<(), ErrorCondition> {
-        let native_type = self
-            .value
-            .ca_basic_type()
-            .map_err(|_| ErrorCondition::NoConvert)?;
-        let value = match value {
-            DbrValue::String(items) if self.is_text => match items.as_slice() {
-                [text] => text.as_str().into(),
-                _ => return Err(ErrorCondition::NoConvert),
+        let kind = match requested_type {
+            Some(kind) => kind,
+            None => DbrType {
+                basic_type: self
+                    .value
+                    .ca_basic_type()
+                    .map_err(|_| ErrorCondition::NoConvert)?,
+                category: DbrCategory::Time,
             },
-            DbrValue::String(_) => value
-                .parse_into(native_type)
-                .map_err(|_| ErrorCondition::NoConvert)?,
-            _ => value.convert_to(native_type)?,
         };
-        // Loading it later would panic, such as for text that is not UTF-8
+        Dbr::from_snapshot_as(kind, &self.load_snapshot())
+    }
+
+    /// Store a value from the CA protocol to the PV, as the type that the PV already has
+    fn store_from_ca(&mut self, value: &DbrValue) -> Result<(), ErrorCondition> {
+        let value = self.value.replacement_from_ca(value)?;
+        // Loading it later would panic
         if !(self.can_load)(&value) {
             return Err(ErrorCondition::NoConvert);
         }
-        self.store(&value)
+        self.store(value);
+        Ok(())
     }
 
-    pub fn store(&mut self, value: &DbrValue) -> Result<(), ErrorCondition> {
-        let native_type = self
-            .value
-            .ca_basic_type()
-            .map_err(|_| ErrorCondition::NoConvert)?;
-        let value = value.convert_to(native_type)?;
+    pub fn store(&mut self, value: Value) {
         // Update the minimum length, if we are now longer
         if let Some(size) = &mut self.minimum_length {
-            *size = (*size).max(value.get_count());
+            let length = match &value {
+                Value::Scalar(Scalar::String(text)) => text.len(),
+                value => value.len(),
+            };
+            *size = (*size).max(length);
         }
-        self.value = value.into();
+        self.value = value;
         self.timestamp = SystemTime::now();
         // Now send off the new value to any listeners
-        let _ = self.sender.send(self.load_snapshot());
-        self.watcher.send_replace(Some(self.load_for_ca(None)));
+        let snapshot = self.load_snapshot();
+        let _ = self.sender.send(snapshot.clone());
+        self.watcher.send_replace(Some(snapshot));
         // Send the "please look at" triggers, filtering out any that are dead
         self.triggers = self
             .triggers
@@ -249,7 +216,6 @@ impl PV {
                 Err(TrySendError::Closed(_)) => None,
             })
             .collect();
-        Ok(())
     }
 }
 
@@ -257,9 +223,8 @@ impl Default for PV {
     fn default() -> Self {
         PV {
             name: String::new(),
-            value: DbrValue::Int(vec![0]).into(),
+            value: 0i16.into(),
             minimum_length: None,
-            is_text: false,
             can_load: |_| true,
             timestamp: SystemTime::now(),
             sender: broadcast::Sender::new(256),
@@ -275,26 +240,21 @@ impl Default for PV {
 /// Get one from [`IntercomProvider::add_pv`] or [`IntercomProvider::build_pv`]. Clones share
 /// the same PV. None of this is async, so it can be used from any thread.
 #[derive(Clone, Debug)]
-pub struct Intercom<T>
-where
-    T: TryFrom<DbrValue> + for<'a> TryFrom<&'a DbrValue> + Clone,
-    DbrValue: From<T>,
-{
+pub struct Intercom<T> {
     pv: Arc<Mutex<PV>>,
     _marker: PhantomData<T>,
 }
 
 impl<T> Intercom<T>
 where
-    T: TryFrom<DbrValue> + for<'a> TryFrom<&'a DbrValue> + Clone,
-    DbrValue: From<T>,
+    T: Into<Value> + for<'a> TryFrom<&'a Value> + Clone,
 {
     fn new(pv: Arc<Mutex<PV>>) -> Self {
         if cfg!(debug_assertions) {
             // Ensure that this pv can be converted into our static type..
             // the library user should not be able to do this, so this
             // indicates an error in our logic
-            let Ok(_) = TryInto::<T>::try_into(pv.lock().unwrap().load()) else {
+            let Ok(_) = T::try_from(&pv.lock().unwrap().value) else {
                 panic!("Failed to convert PV to static type");
             };
         }
@@ -306,8 +266,7 @@ where
 
     /// Get the current value
     pub fn load(&self) -> T {
-        let value = self.pv.lock().unwrap().load();
-        match value.try_into() {
+        match T::try_from(&self.pv.lock().unwrap().value) {
             Ok(v) => v,
             _ => panic!("Provider logic should ensure this conversion never fails!"),
         }
@@ -315,11 +274,7 @@ where
 
     /// Set the value, and send it to everything that is subscribed
     pub fn store(&self, value: T) {
-        self.pv
-            .lock()
-            .unwrap()
-            .store(&(value).into())
-            .expect("Provider logic should ensure this never fails");
+        self.pv.lock().unwrap().store(value.into());
     }
 
     /// Receive every value from now on, whether from a client or the application
@@ -332,18 +287,14 @@ where
         }
     }
     /// Follow the latest value, whether from a client or the application
-    pub fn watch(&self) -> Watcher<T> {
+    pub fn watch(&self) -> Watcher<T, Snapshot> {
         Watcher::new(self.pv.lock().unwrap().watcher.subscribe())
     }
 }
 
 /// Wrap a broadcast receiver of updates into a receiver that converts to a specific type
 #[derive(Debug)]
-pub struct ConverterReceiver<T>
-where
-    T: TryFrom<DbrValue>,
-    DbrValue: From<T>,
-{
+pub struct ConverterReceiver<T> {
     receiver: broadcast::Receiver<Snapshot>,
     _phantom: PhantomData<T>,
 }
@@ -396,15 +347,9 @@ impl From<broadcast::error::TryRecvError> for ConverterTryRecvError {
         }
     }
 }
-/// Convert an update to the type of the receiver, using the same rules as for a CA value
-fn convert_update<T: TryFrom<DbrValue>>(value: &Value) -> Option<T> {
-    T::try_from(DbrValue::try_from(value).ok()?).ok()
-}
-
 impl<T> ConverterReceiver<T>
 where
-    T: TryFrom<DbrValue>,
-    DbrValue: From<T>,
+    T: for<'a> TryFrom<&'a Value>,
 {
     /// Wait for the next value
     pub async fn recv(&mut self) -> Result<T, ConverterRecvError> {
@@ -413,7 +358,7 @@ where
             .await
             .map_err(|e| e.into())
             .and_then(|snapshot| {
-                convert_update(&snapshot.value).ok_or(ConverterRecvError::ConversionError)
+                T::try_from(&snapshot.value).map_err(|_| ConverterRecvError::ConversionError)
             })
     }
     /// Get the next value, if there is already one waiting
@@ -422,7 +367,7 @@ where
             .try_recv()
             .map_err(|e| e.into())
             .and_then(|snapshot| {
-                convert_update(&snapshot.value).ok_or(ConverterTryRecvError::ConversionError)
+                T::try_from(&snapshot.value).map_err(|_| ConverterTryRecvError::ConversionError)
             })
     }
     /// Create another receiver, for values arriving from now on
@@ -475,6 +420,11 @@ pub struct PVAlreadyExists;
 /// numbers unless told otherwise, such as with `caget -S`. Use a `Vec<String>` for CA strings,
 /// which are limited to 39 bytes each.
 ///
+/// A PV can have any of the types in [`ScalarType`](crate::value::ScalarType), or an array of them. CA
+/// does not have all of these, so clients see [the closest one](crate::value::ca). For your own
+/// type, implement `From<YourType> for Value` and `TryFrom<&Value> for YourType`. It must always
+/// become the same type of [`Value`]. A write from a client is refused if the second of these fails.
+///
 /// Clones share the same PVs, and PVs can be added while a server is running.
 #[derive(Clone, Default)]
 pub struct IntercomProvider {
@@ -503,8 +453,7 @@ impl IntercomProvider {
         automatic_rbv: bool,
     ) -> Result<Intercom<T>, PVAlreadyExists>
     where
-        T: TryFrom<DbrValue> + for<'a> TryFrom<&'a DbrValue> + Clone,
-        DbrValue: From<T>,
+        T: Into<Value> + for<'a> TryFrom<&'a Value> + Clone,
     {
         let name = pv.lock().unwrap().name.clone();
         let rbv_name = automatic_rbv.then(|| format!("{name}_RBV"));
@@ -537,8 +486,7 @@ impl IntercomProvider {
         initial_value: T,
     ) -> Result<Intercom<T>, PVAlreadyExists>
     where
-        T: TryFrom<DbrValue> + for<'a> TryFrom<&'a DbrValue> + Clone + Default + DefaultEpicsClass,
-        DbrValue: From<T>,
+        T: Into<Value> + for<'a> TryFrom<&'a Value> + Clone,
     {
         self.build_pv(name, initial_value).build()
     }
@@ -546,8 +494,7 @@ impl IntercomProvider {
     /// Create a [PVBuilder] for customisation
     pub fn build_pv<T>(&mut self, name: &str, initial_value: T) -> PVBuilder<'_, T>
     where
-        T: TryFrom<DbrValue> + for<'a> TryFrom<&'a DbrValue> + Clone + Default,
-        DbrValue: From<T>,
+        T: Into<Value> + for<'a> TryFrom<&'a Value> + Clone,
     {
         PVBuilder {
             name: name.to_string(),
@@ -594,7 +541,7 @@ impl Provider for IntercomProvider {
                 .clone()
         };
         let pv = pv.lock().unwrap();
-        Ok(pv.load_for_ca(requested_type))
+        pv.load_for_ca(requested_type)
     }
 
     fn get_access_right(
@@ -684,7 +631,7 @@ mod tests {
         messages::{ClientMessage, ErrorCondition, EventAdd, Message, MonitorMask, ReadNotify},
         providers::{
             IntercomProvider, SubscriberId,
-            intercom::{Intercom, PV, value_as_dbr},
+            intercom::{Intercom, PV},
         },
         utils::test::{bare_test_client, test_server},
         value::{Snapshot, Value, meta::Alarm},
@@ -694,14 +641,19 @@ mod tests {
     fn test_string_intercom() {
         let pv = Arc::new(Mutex::new(PV {
             name: "TEST".to_owned(),
-            value: DbrValue::from("Test String").into(),
+            value: "Test String".into(),
             ..Default::default()
         }));
         let si = Intercom::<String>::new(pv.clone());
         // let si = StringIntercom::new(pv.clone());
         assert_eq!(si.load(), "Test String");
         assert_eq!(
-            pv.lock().unwrap().load_for_ca(None).data_type().basic_type,
+            pv.lock()
+                .unwrap()
+                .load_for_ca(None)
+                .unwrap()
+                .data_type()
+                .basic_type,
             DbrBasicType::Char
         );
     }
@@ -791,7 +743,7 @@ mod tests {
         assert_eq!(updates.len(), 3);
         for expected in [1i32, 2, 3] {
             let value = updates.try_recv().unwrap().value;
-            assert_eq!(value, Value::from(vec![expected]));
+            assert_eq!(value, Value::from(expected));
         }
     }
 
@@ -867,22 +819,14 @@ mod tests {
             15
         );
 
-        // An enum-typed value still reads back as DBR_ENUM - the asymmetric u16 mapping
-        // in `value::ca` exists for exactly this case
+        // An enum-typed value still reads back as DBR_ENUM
         let pv = PV {
             name: "MODE".to_owned(),
             value: DbrValue::Enum(2).into(),
             ..Default::default()
         };
-        assert_eq!(pv.load(), DbrValue::Enum(2));
-        assert_eq!(
-            pv.load_for_ca(None).data_type().basic_type,
-            DbrBasicType::Enum
-        );
-        assert_eq!(
-            value_as_dbr(&Value::from(DbrValue::Enum(2))),
-            DbrValue::Enum(2)
-        );
+        let dbr = pv.load_for_ca(None).unwrap();
+        assert_eq!(dbr.value(), &DbrValue::Enum(2));
     }
 
     /// What subscribers now receive: a neutral value, already padded, with the metadata
@@ -898,7 +842,7 @@ mod tests {
         let (_subscriber, _triggers, mut updates) = monitor(&mut provider, "ARRAY", 4);
 
         array.store(vec![7i32, 8]);
-        let Snapshot { value, meta } = updates.try_recv().unwrap();
+        let Snapshot { value, meta, .. } = updates.try_recv().unwrap();
         assert_eq!(
             value,
             Value::from(vec![7i32, 8, 0, 0]),
@@ -1031,7 +975,7 @@ mod tests {
                 };
                 assert_eq!(check_update(receive(Some(add.into())).await), id as u32);
             }
-            pv.lock().unwrap().store(&value).unwrap();
+            pv.lock().unwrap().store(value.clone().into());
             let mut updated = Vec::new();
             for _ in every_type() {
                 updated.push(check_update(receive(None).await));
@@ -1049,12 +993,7 @@ mod tests {
     fn record_type_matches_the_value() {
         fn check<T>(value: T, expected: &str)
         where
-            T: TryFrom<DbrValue>
-                + for<'a> TryFrom<&'a DbrValue>
-                + Clone
-                + Default
-                + crate::dbr::DefaultEpicsClass,
-            DbrValue: From<T>,
+            T: Into<Value> + for<'a> TryFrom<&'a Value> + Clone,
         {
             let mut provider = IntercomProvider::new();
             let _added = provider.add_pv("ADDED", value.clone()).unwrap();
@@ -1085,5 +1024,70 @@ mod tests {
         check(vec![1f32], "aao");
         check(vec![1f64], "aao");
         check(vec!["text".to_string()], "waveform");
+    }
+
+    /// Read a PV as the server does for a client that asks for this type
+    fn read_as(provider: &IntercomProvider, name: &str, kind: &str) -> Result<DbrValue, ()> {
+        let kind: DbrType = kind.parse().unwrap();
+        let dbr = provider.read_value(name, Some(kind)).map_err(|_| ())?;
+        Ok(dbr.convert_to(kind).map_err(|_| ())?.take_value())
+    }
+
+    fn strings(items: &[&str]) -> DbrValue {
+        DbrValue::String(items.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// Only the type of the PV says whether the bytes are numbers or text
+    #[test]
+    fn bytes_are_numbers_unless_the_pv_is_text() {
+        let mut p = IntercomProvider::new();
+        p.add_pv("NUMBER", 65i8).unwrap();
+        p.add_pv("NUMBERS", vec![65i8, -1]).unwrap();
+        p.add_pv("TEXT", "A".to_string()).unwrap();
+        assert_eq!(read_as(&p, "NUMBER", "DBR_STRING"), Ok(strings(&["65"])));
+        assert_eq!(
+            read_as(&p, "NUMBERS", "DBR_STRING"),
+            Ok(strings(&["65", "-1"]))
+        );
+        assert_eq!(read_as(&p, "TEXT", "DBR_STRING"), Ok(strings(&["A"])));
+        // The server knows the sign, even though CA's Char does not have one
+        assert_eq!(
+            read_as(&p, "NUMBERS", "DBR_LONG"),
+            Ok(DbrValue::Long(vec![65, -1]))
+        );
+        assert_eq!(
+            read_as(&p, "NUMBERS", "DBR_CHAR"),
+            Ok(DbrValue::Char(vec![65, -1]))
+        );
+    }
+
+    /// The stored value has the type that the application chose, and not what CA sends
+    #[test]
+    fn stored_values_keep_their_type() {
+        fn stored(p: &IntercomProvider, name: &str) -> Value {
+            p.pvs.lock().unwrap()[name].pv.lock().unwrap().value.clone()
+        }
+        let mut p = IntercomProvider::new();
+        p.add_pv("NUMBER", 1.5).unwrap();
+        p.add_pv("TEXT", "abc".to_string()).unwrap();
+        p.add_pv("FLAG", true).unwrap();
+        p.add_pv("ONE", vec![7i32]).unwrap();
+        p.add_pv("NONE", Vec::<i32>::new()).unwrap();
+        assert_eq!(stored(&p, "NUMBER"), Value::from(1.5));
+        assert_eq!(stored(&p, "TEXT"), Value::from("abc"));
+        assert_eq!(stored(&p, "FLAG"), Value::from(true));
+        assert_eq!(stored(&p, "ONE"), Value::from(vec![7i32]));
+        assert_eq!(stored(&p, "NONE"), Value::from(Vec::<i32>::new()));
+
+        // Including after clients have written other types to them
+        let mut write = |name: &str, value: DbrValue| {
+            p.write_value(name, Dbr::Basic(value)).unwrap();
+            stored(&p, name)
+        };
+        assert_eq!(write("NUMBER", 2i32.into()), Value::from(2.0));
+        assert_eq!(write("TEXT", "def".into()), Value::from("def"));
+        assert_eq!(write("FLAG", 0i32.into()), Value::from(false));
+        assert_eq!(write("ONE", 8i16.into()), Value::from(vec![8i32]));
+        assert_eq!(write("NONE", 9i16.into()), Value::from(vec![9i32]));
     }
 }

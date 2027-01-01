@@ -244,3 +244,49 @@ async fn a_number_written_to_a_string_pv_is_text() {
     put(&client, "STRINGS", 2.5).await.unwrap();
     assert_eq!(pv.load(), ["2.5"]);
 }
+
+/// CA's `Char` has no sign, so -1 would arrive as 255
+#[tokio::test]
+async fn negative_bytes_keep_their_sign() {
+    let mut recorder = Recorder::default();
+    let number = recorder.inner.add_pv("N", 0i32).unwrap();
+    let bytes = recorder.inner.add_pv("BYTES", vec![0i8]).unwrap();
+    let written = recorder.written.clone();
+    let (client, _server) = connected_client_server(recorder).await;
+    put(&client, "N", -1i8).await.unwrap();
+    assert_eq!(number.load(), -1);
+    put(&client, "BYTES", vec![-1i8]).await.unwrap();
+    assert_eq!(bytes.load(), [-1]);
+    assert_eq!(
+        written.lock().unwrap().take(),
+        Some(DbrValue::Char(vec![-1]))
+    );
+}
+
+/// An application can use types that CA does not have
+#[tokio::test]
+async fn unsigned_and_64_bit_numbers() {
+    let mut provider = IntercomProvider::new();
+    let byte = provider.add_pv("U8", 200u8).unwrap();
+    let short = provider.add_pv("U16", u16::MAX).unwrap();
+    let long = provider.add_pv("U32", u32::MAX).unwrap();
+    let huge = provider.add_pv("I64", vec![1i64 << 40]).unwrap();
+    let (client, _server) = connected_client_server(provider).await;
+
+    assert_eq!(client.get::<i32>("U8").await.unwrap(), 200);
+    assert_eq!(client.get::<i32>("U16").await.unwrap(), 65535);
+    assert_eq!(client.get::<f64>("U32").await.unwrap(), 4294967295.0);
+    let got = client.get::<Vec<f64>>("I64").await.unwrap();
+    assert_eq!(got, [1099511627776.0]);
+
+    put(&client, "U8", 255i32).await.unwrap();
+    put(&client, "U16", 40000i32).await.unwrap();
+    put(&client, "U32", "3000000000").await.unwrap();
+    put(&client, "I64", vec![-1.0, 2.0]).await.unwrap();
+    assert!(put(&client, "U8", 256i32).await.is_err());
+    assert!(put(&client, "U32", -1i32).await.is_err());
+    assert_eq!(byte.load(), 255);
+    assert_eq!(short.load(), 40000);
+    assert_eq!(long.load(), 3_000_000_000);
+    assert_eq!(huge.load(), [-1, 2]);
+}

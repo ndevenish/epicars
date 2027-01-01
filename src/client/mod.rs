@@ -20,7 +20,7 @@ pub use client::{Client, ClientBuilder, GetError, PutError};
 pub use connection::{ConnectionClosed, ConnectionState, ConnectionWatcher};
 pub use put::PutValue;
 pub use receivers::{
-    SubscriberRecvError, SubscriberTryRecvError, Subscription, Watcher, WatcherError,
+    SubscriberRecvError, SubscriberTryRecvError, Subscription, WatchSource, Watcher, WatcherError,
 };
 pub use repeater::RepeaterMode;
 pub use searcher::{CouldNotFindError, Searcher, SearcherBuilder};

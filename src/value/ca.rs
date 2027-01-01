@@ -1,45 +1,45 @@
 //! Conversions between CA's [`DbrValue`] and the neutral [`Value`].
 //!
-//! These are the adapters that let the CA wire format and the neutral model coexist,
-//! and they are deliberately asymmetric:
+//! Every [`DbrValue`] has a neutral form, but not the reverse, because CA has no structures or
+//! unions.
 //!
-//! - `From<&DbrValue> for Value` is **total**. Every DBR value has a neutral form.
-//! - `TryFrom<&Value> for DbrValue` is **partial**. CA has no structures, no unions,
-//!   no 64-bit integers, and only one unsigned type.
+//! ## Types that CA does not have
 //!
-//! ## What the mapping does
+//! These are sent in the same way as by an IOC, except for `bool` and text, which it does not have
+//! as such:
 //!
-//! Every DBR value except `Enum` is a `Vec`, so it maps to a [`ScalarArray`] rather
-//! than a [`Scalar`] - a one-element array, in the common scalar case. The reverse
-//! direction accepts both.
+//! | Neutral | CA |
+//! |---|---|
+//! | `bool` | `Char`, 0 or 1 |
+//! | `i8`, `u8` | `Char` |
+//! | `i16` | `Int` |
+//! | `u16`, `i32` | `Long` |
+//! | `u32`, `i64`, `u64` | `Double` |
+//! | one `String` | `Char` array, so that it can be any length |
+//! | array of `String` | `String` array, of up to 39 bytes each |
+//! | `enum_t` structure | `Enum` |
 //!
-//! Unsigned values **widen to the next signed CA type** rather than being truncated or
-//! rejected: `u8` becomes `DBR_SHORT`, `u16` and `u32` become `DBR_LONG`. That is
-//! lossless, so a `u32` fails only when it genuinely exceeds `i32::MAX`.
+//! Every `u32` is exact as a `Double`, but 64-bit integers over 2⁵³ are rounded. Reading one as a
+//! string gives all of its digits.
 //!
-//! `bool` becomes `DBR_CHAR` `0`/`1`, CA having no boolean type.
+//! ## Bytes
 //!
-//! ## The `u16` / `Enum` special case
+//! CA's `Char` is an unsigned byte, and is used for `i8`, `u8` and text. Only the type of the PV says
+//! which it is, so convert directly from a [`Value`] to the type that a client asked for, and not by
+//! way of a `Char`. For example, 65 as a string is `"65"` if it is a number, but `"A"` if it is text.
 //!
-//! CA's only unsigned type is the enum index, so a `u16` **scalar** maps back to
-//! [`DbrValue::Enum`], while a `u16` **array** maps to `DBR_LONG` like any other
-//! integer array. The asymmetry is what makes `Enum → Value → Enum` return the
-//! original, which the provider storage move in plan item 0.4 depends on: an
-//! enum-typed PV whose storage has become a `Value` must still read back over CA as
-//! `DBR_ENUM`.
+//! ## Enums
 //!
-//! ## `Dbr` as a projection
-//!
-//! [`Dbr`] keeps its variants, but gains a pair of adapters -
-//! [`Dbr::to_snapshot`] and [`Dbr::from_snapshot`] - that make the whole
-//! category enum a *projection* of a [`Snapshot`]. Keeping the variants is deliberate:
-//! decomposing the category into composable optional fields would change the CA wire
-//! path, and cannot be behaviour-neutral. That is Phase 3's job, once pvAccess has shown
-//! what the metadata actually needs to do.
+//! An enum is the same structure as in PVA, `enum_t`, with an `index` and `choices`. CA only sends
+//! the choices as metadata, so they are empty when converting from a [`DbrValue`].
 
-use crate::dbr::{Dbr, DbrBasicType, DbrCategory, DbrControl, DbrGraphics, DbrValue, Status};
+use crate::dbr::{
+    Dbr, DbrBasicType, DbrCategory, DbrControl, DbrGraphics, DbrType, DbrValue, Status,
+    number_to_text, text_from_chars,
+};
+use crate::messages::ErrorCondition;
 use crate::value::meta::{Alarm, AlarmSeverity, Control, Display, Meta, TimeStamp};
-use crate::value::{Scalar, ScalarArray, ScalarType, Snapshot, Value};
+use crate::value::{Scalar, ScalarArray, ScalarType, Snapshot, Structure, Value};
 
 /// Why a [`Value`] could not be expressed as a [`DbrValue`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -47,19 +47,32 @@ pub enum DbrConversionError {
     /// CA transfers flat arrays of primitives and nothing else.
     #[error("CA has no representation for a {0}")]
     Unrepresentable(&'static str),
-    /// CA's widest integer is `i32`.
-    #[error("CA integers are at most 32 bits, so a {} does not fit", .0.name())]
-    IntegerTooWide(ScalarType),
-    /// An unsigned value too large for the signed CA type it would widen into.
-    #[error("{} value {value} is outside the range of any signed CA type", .source_type.name())]
-    OutOfRange { source_type: ScalarType, value: u64 },
+}
+
+/// The type identifier of PVA's structure for an enum
+const ENUM_ID: &str = "enum_t";
+
+/// An enum without the names of its choices, which a [`DbrValue`] does not have
+fn enum_value(index: u16) -> Value {
+    Structure::with_id(ENUM_ID)
+        .with("index", i32::from(index))
+        .with("choices", Vec::<String>::new())
+        .into()
+}
+
+/// The index of an enum that CA can send, or `None` for any other structure
+fn enum_index(structure: &Structure) -> Option<u16> {
+    if structure.id() != Some(ENUM_ID) {
+        return None;
+    }
+    let index = i32::try_from(structure.get("index")?).ok()?;
+    index.try_into().ok()
 }
 
 impl From<DbrValue> for Value {
     fn from(value: DbrValue) -> Value {
         match value {
-            // See the module docs: a scalar u16 is CA's enum index
-            DbrValue::Enum(v) => Value::Scalar(Scalar::UShort(v)),
+            DbrValue::Enum(v) => enum_value(v),
             DbrValue::String(v) => Value::ScalarArray(ScalarArray::String(v)),
             DbrValue::Char(v) => Value::ScalarArray(ScalarArray::Byte(v)),
             DbrValue::Int(v) => Value::ScalarArray(ScalarArray::Short(v)),
@@ -80,14 +93,15 @@ impl TryFrom<&Value> for DbrValue {
     type Error = DbrConversionError;
 
     fn try_from(value: &Value) -> Result<DbrValue, DbrConversionError> {
-        match value {
-            Value::Scalar(scalar) => scalar_to_dbr(scalar),
-            Value::ScalarArray(array) => array_to_dbr(array),
-            Value::Structure(_) => Err(DbrConversionError::Unrepresentable("structure")),
-            Value::StructureArray(_) => Err(DbrConversionError::Unrepresentable("structure array")),
-            Value::Union(_) => Err(DbrConversionError::Unrepresentable("union")),
-            Value::VariantUnion(_) => Err(DbrConversionError::Unrepresentable("variant union")),
+        let kind = value.ca_basic_type()?;
+        Ok(match value {
+            Value::Scalar(Scalar::String(text)) => Some(text.as_str().into()),
+            Value::Scalar(scalar) => array_to_dbr(&scalar.to_array(), kind),
+            Value::ScalarArray(array) => array_to_dbr(array, kind),
+            Value::Structure(structure) => enum_index(structure).map(DbrValue::Enum),
+            _ => None,
         }
+        .expect("every value fits in its own CA type"))
     }
 }
 
@@ -102,17 +116,15 @@ impl TryFrom<Value> for DbrValue {
 impl Value {
     /// Which CA basic type this value would encode as, without encoding it.
     ///
-    /// Useful for the "coerce a write to the type already stored" path, where converting
-    /// the whole array just to read its type off would be wasteful. Kept next to
-    /// [`DbrValue::try_from`] because the two must agree, which
-    /// `ca_basic_type_agrees_with_conversion` checks.
-    ///
-    /// Reports the *type*, so a `u32` array answers `Long` even though converting it may
-    /// still fail on an individual out-of-range element.
+    /// This is the native type that CA clients are told for a PV with this value.
     pub fn ca_basic_type(&self) -> Result<DbrBasicType, DbrConversionError> {
         let element_type = match self {
+            Value::Scalar(Scalar::String(_)) => return Ok(DbrBasicType::Char),
             Value::Scalar(scalar) => scalar.scalar_type(),
             Value::ScalarArray(array) => array.element_type(),
+            Value::Structure(structure) if enum_index(structure).is_some() => {
+                return Ok(DbrBasicType::Enum);
+            }
             Value::Structure(_) => return Err(DbrConversionError::Unrepresentable("structure")),
             Value::StructureArray(_) => {
                 return Err(DbrConversionError::Unrepresentable("structure array"));
@@ -123,64 +135,190 @@ impl Value {
             }
         };
         Ok(match element_type {
-            ScalarType::Bool | ScalarType::Byte => DbrBasicType::Char,
-            ScalarType::UByte | ScalarType::Short => DbrBasicType::Int,
-            // See the module docs: a scalar u16 is CA's enum index, an array is data
-            ScalarType::UShort => match self {
-                Value::Scalar(_) => DbrBasicType::Enum,
-                _ => DbrBasicType::Long,
-            },
-            ScalarType::Int | ScalarType::UInt => DbrBasicType::Long,
-            ScalarType::Long => return Err(DbrConversionError::IntegerTooWide(ScalarType::Long)),
-            ScalarType::ULong => return Err(DbrConversionError::IntegerTooWide(ScalarType::ULong)),
+            ScalarType::Bool | ScalarType::Byte | ScalarType::UByte => DbrBasicType::Char,
+            ScalarType::Short => DbrBasicType::Int,
+            ScalarType::UShort | ScalarType::Int => DbrBasicType::Long,
             ScalarType::Float => DbrBasicType::Float,
-            ScalarType::Double => DbrBasicType::Double,
+            ScalarType::UInt | ScalarType::Long | ScalarType::ULong | ScalarType::Double => {
+                DbrBasicType::Double
+            }
             ScalarType::String => DbrBasicType::String,
+        })
+    }
+
+    /// The EPICS record type that could hold this, to tell CA clients
+    pub(crate) fn default_record_type(&self) -> &'static str {
+        let element_type = self.scalar_type();
+        let is_float = matches!(element_type, Some(ScalarType::Float | ScalarType::Double));
+        match self {
+            Value::Scalar(Scalar::Bool(_)) => "bo",
+            Value::Scalar(Scalar::String(_)) => "waveform",
+            Value::Scalar(_) if is_float => "ao",
+            Value::Scalar(_) => "longout",
+            Value::ScalarArray(_) if is_float => "aao",
+            Value::Structure(structure) if enum_index(structure).is_some() => "mbbo",
+            _ => "waveform",
+        }
+    }
+
+    /// Convert to the type that a CA client asked for
+    ///
+    /// Text that is sent as bytes is padded with nulls to at least `text_length`.
+    fn to_ca(&self, kind: DbrBasicType, text_length: usize) -> Result<DbrValue, ErrorCondition> {
+        let array = match self {
+            Value::Scalar(Scalar::String(text)) if kind == DbrBasicType::String => {
+                return Ok(DbrValue::String(vec![text.clone()]));
+            }
+            Value::Scalar(Scalar::String(text)) => {
+                let mut bytes = DbrValue::from(text.as_str());
+                if bytes.get_count() < text_length {
+                    let _ = bytes.resize(text_length);
+                }
+                return bytes.convert_to(kind);
+            }
+            Value::Scalar(scalar) => &scalar.to_array(),
+            Value::ScalarArray(array) => array,
+            _ => {
+                let native = DbrValue::try_from(self).map_err(|_| ErrorCondition::NoConvert)?;
+                return native.convert_to(kind);
+            }
+        };
+        match array {
+            ScalarArray::String(items) => DbrValue::String(items.clone()).convert_to(kind),
+            _ => array_to_dbr(array, kind).ok_or(ErrorCondition::NoConvert),
+        }
+    }
+
+    /// Convert something that a CA client wrote into the type of this value, which it replaces
+    ///
+    /// Fails if it does not fit, such as several numbers for a single one, or bytes for text that
+    /// are not UTF-8.
+    pub(crate) fn replacement_from_ca(&self, written: &DbrValue) -> Result<Value, ErrorCondition> {
+        self.converted_from_ca(written)
+            .ok_or(ErrorCondition::NoConvert)
+    }
+
+    fn converted_from_ca(&self, written: &DbrValue) -> Option<Value> {
+        Some(match self {
+            Value::Scalar(Scalar::String(_)) => text_from_dbr(written)?.into(),
+            Value::Scalar(scalar) => {
+                let array = array_from_dbr(scalar.scalar_type(), written)?;
+                Value::Scalar(array.into_single()?)
+            }
+            Value::ScalarArray(array) => array_from_dbr(array.element_type(), written)?.into(),
+            Value::Structure(structure) => {
+                enum_index(structure)?;
+                let DbrValue::Enum(index) = written else {
+                    return None;
+                };
+                let mut structure = structure.clone();
+                structure.insert("index", i32::from(*index));
+                structure.into()
+            }
+            _ => return None,
         })
     }
 }
 
-/// Widen an unsigned value into `i32`, the widest signed integer CA has.
-fn widen_unsigned(value: u64, source_type: ScalarType) -> Result<i32, DbrConversionError> {
-    i32::try_from(value).map_err(|_| DbrConversionError::OutOfRange { source_type, value })
+/// Convert every number, unless one does not fit
+fn cast<T: num_traits::NumCast + Copy, U: num_traits::NumCast>(numbers: &[T]) -> Option<Vec<U>> {
+    numbers
+        .iter()
+        .map(|n| num_traits::NumCast::from(*n))
+        .collect()
 }
 
-fn scalar_to_dbr(scalar: &Scalar) -> Result<DbrValue, DbrConversionError> {
-    Ok(match scalar {
-        Scalar::Bool(v) => DbrValue::Char(vec![i8::from(*v)]),
-        Scalar::Byte(v) => DbrValue::Char(vec![*v]),
-        Scalar::UByte(v) => DbrValue::Int(vec![i16::from(*v)]),
-        Scalar::Short(v) => DbrValue::Int(vec![*v]),
-        // See the module docs: a scalar u16 is CA's enum index
-        Scalar::UShort(v) => DbrValue::Enum(*v),
-        Scalar::Int(v) => DbrValue::Long(vec![*v]),
-        Scalar::UInt(v) => DbrValue::Long(vec![widen_unsigned((*v).into(), ScalarType::UInt)?]),
-        Scalar::Long(_) => Err(DbrConversionError::IntegerTooWide(ScalarType::Long))?,
-        Scalar::ULong(_) => Err(DbrConversionError::IntegerTooWide(ScalarType::ULong))?,
-        Scalar::Float(v) => DbrValue::Float(vec![*v]),
-        Scalar::Double(v) => DbrValue::Double(vec![*v]),
-        Scalar::String(v) => DbrValue::String(vec![v.clone()]),
-    })
+/// Convert numbers to any CA type, or strings to strings. `None` if one does not fit
+fn array_to_dbr(array: &ScalarArray, kind: DbrBasicType) -> Option<DbrValue> {
+    fn numbers<T>(items: &[T], kind: DbrBasicType) -> Option<DbrValue>
+    where
+        T: num_traits::NumCast + Copy + std::fmt::Display + std::fmt::LowerExp,
+    {
+        Some(match kind {
+            // This has no sign, but clients that expect one will see the same bytes as -1
+            DbrBasicType::Char => DbrValue::Char(
+                items
+                    .iter()
+                    .map(|n| n.to_i8().or_else(|| n.to_u8().map(|n| n as i8)))
+                    .collect::<Option<_>>()?,
+            ),
+            DbrBasicType::Int => DbrValue::Int(cast(items)?),
+            DbrBasicType::Long => DbrValue::Long(cast(items)?),
+            DbrBasicType::Float => DbrValue::Float(cast(items)?),
+            DbrBasicType::Double => DbrValue::Double(cast(items)?),
+            DbrBasicType::String => DbrValue::String(items.iter().map(number_to_text).collect()),
+            DbrBasicType::Enum => return None,
+        })
+    }
+    match array {
+        ScalarArray::Bool(v) => numbers(&v.iter().map(|b| u8::from(*b)).collect::<Vec<_>>(), kind),
+        ScalarArray::Byte(v) => numbers(v, kind),
+        ScalarArray::UByte(v) => numbers(v, kind),
+        ScalarArray::Short(v) => numbers(v, kind),
+        ScalarArray::UShort(v) => numbers(v, kind),
+        ScalarArray::Int(v) => numbers(v, kind),
+        ScalarArray::UInt(v) => numbers(v, kind),
+        ScalarArray::Long(v) => numbers(v, kind),
+        ScalarArray::ULong(v) => numbers(v, kind),
+        ScalarArray::Float(v) => numbers(v, kind),
+        ScalarArray::Double(v) => numbers(v, kind),
+        ScalarArray::String(v) if kind == DbrBasicType::String => Some(DbrValue::String(v.clone())),
+        ScalarArray::String(_) => None,
+    }
 }
 
-fn array_to_dbr(array: &ScalarArray) -> Result<DbrValue, DbrConversionError> {
-    Ok(match array {
-        ScalarArray::Bool(v) => DbrValue::Char(v.iter().map(|b| i8::from(*b)).collect()),
-        ScalarArray::Byte(v) => DbrValue::Char(v.clone()),
-        ScalarArray::UByte(v) => DbrValue::Int(v.iter().map(|n| i16::from(*n)).collect()),
-        ScalarArray::Short(v) => DbrValue::Int(v.clone()),
-        ScalarArray::UShort(v) => DbrValue::Long(v.iter().map(|n| i32::from(*n)).collect()),
-        ScalarArray::Int(v) => DbrValue::Long(v.clone()),
-        ScalarArray::UInt(v) => DbrValue::Long(
-            v.iter()
-                .map(|n| widen_unsigned((*n).into(), ScalarType::UInt))
-                .collect::<Result<Vec<i32>, _>>()?,
-        ),
-        ScalarArray::Long(_) => Err(DbrConversionError::IntegerTooWide(ScalarType::Long))?,
-        ScalarArray::ULong(_) => Err(DbrConversionError::IntegerTooWide(ScalarType::ULong))?,
-        ScalarArray::Float(v) => DbrValue::Float(v.clone()),
-        ScalarArray::Double(v) => DbrValue::Double(v.clone()),
-        ScalarArray::String(v) => DbrValue::String(v.clone()),
+/// Get a single piece of text from strings, UTF-8 bytes, or a number
+fn text_from_dbr(written: &DbrValue) -> Option<String> {
+    let mut items = match written {
+        DbrValue::Char(bytes) => return text_from_chars(bytes),
+        _ => strings_from_dbr(written)?,
+    };
+    // There is only room for one, so do not pick one or join them
+    if items.len() > 1 { None } else { items.pop() }
+}
+
+fn strings_from_dbr(written: &DbrValue) -> Option<Vec<String>> {
+    match written.convert_to(DbrBasicType::String).ok()? {
+        DbrValue::String(items) => Some(items),
+        _ => None,
+    }
+}
+
+/// Convert to an array of any type, or `None` if that is not possible for every item
+fn array_from_dbr(element_type: ScalarType, written: &DbrValue) -> Option<ScalarArray> {
+    fn numbers<T: num_traits::NumCast + std::str::FromStr>(written: &DbrValue) -> Option<Vec<T>> {
+        match written {
+            DbrValue::String(items) => items.iter().map(|s| s.parse().ok()).collect(),
+            DbrValue::Enum(index) => cast(&[*index]),
+            // CA's Char is unsigned
+            DbrValue::Char(v) => v
+                .iter()
+                .map(|n| num_traits::NumCast::from(*n as u8))
+                .collect(),
+            DbrValue::Int(v) => cast(v),
+            DbrValue::Long(v) => cast(v),
+            DbrValue::Float(v) => cast(v),
+            DbrValue::Double(v) => cast(v),
+        }
+    }
+    Some(match (element_type, written) {
+        (ScalarType::Bool, _) => {
+            let numbers = numbers::<f64>(written)?;
+            ScalarArray::Bool(numbers.into_iter().map(|n| n != 0.0).collect())
+        }
+        // These are the same bytes, whatever the sign
+        (ScalarType::Byte, DbrValue::Char(bytes)) => ScalarArray::Byte(bytes.clone()),
+        (ScalarType::Byte, _) => ScalarArray::Byte(numbers(written)?),
+        (ScalarType::UByte, _) => ScalarArray::UByte(numbers(written)?),
+        (ScalarType::Short, _) => ScalarArray::Short(numbers(written)?),
+        (ScalarType::UShort, _) => ScalarArray::UShort(numbers(written)?),
+        (ScalarType::Int, _) => ScalarArray::Int(numbers(written)?),
+        (ScalarType::UInt, _) => ScalarArray::UInt(numbers(written)?),
+        (ScalarType::Long, _) => ScalarArray::Long(numbers(written)?),
+        (ScalarType::ULong, _) => ScalarArray::ULong(numbers(written)?),
+        (ScalarType::Float, _) => ScalarArray::Float(numbers(written)?),
+        (ScalarType::Double, _) => ScalarArray::Double(numbers(written)?),
+        (ScalarType::String, _) => ScalarArray::String(strings_from_dbr(written)?),
     })
 }
 
@@ -268,14 +406,35 @@ impl Dbr {
         category: DbrCategory,
         snapshot: &Snapshot,
     ) -> Result<Dbr, DbrConversionError> {
-        let meta = &snapshot.meta;
         let value = DbrValue::try_from(&snapshot.value)?;
+        Ok(Dbr::with_meta(category, value, &snapshot.meta))
+    }
+
+    /// Convert a snapshot to the type that a client asked for
+    ///
+    /// Unlike using [`Dbr::from_snapshot`] and then [`Dbr::convert_to`], this can tell apart the
+    /// types that CA does not have, such as text and numbers that are both sent as bytes.
+    pub(crate) fn from_snapshot_as(
+        kind: DbrType,
+        snapshot: &Snapshot,
+    ) -> Result<Dbr, ErrorCondition> {
+        if kind.category == DbrCategory::ClassName {
+            return Err(ErrorCondition::NoConvert);
+        }
+        let value = snapshot
+            .value
+            .to_ca(kind.basic_type, snapshot.ca_text_length)?;
+        Ok(Dbr::with_meta(kind.category, value, &snapshot.meta))
+    }
+
+    /// Add whichever metadata belongs to a category
+    fn with_meta(category: DbrCategory, value: DbrValue, meta: &Meta) -> Dbr {
         let status = meta.alarm.as_ref().map(Status::from).unwrap_or_default();
         let kind = value.get_type();
         let graphics = || {
             DbrGraphics::from_display(kind, meta.display.as_ref().unwrap_or(&Display::default()))
         };
-        Ok(match category {
+        match category {
             DbrCategory::Basic => Dbr::Basic(value),
             DbrCategory::Status => Dbr::Status { status, value },
             DbrCategory::Time => Dbr::Time {
@@ -301,7 +460,7 @@ impl Dbr {
                 ),
                 value,
             },
-        })
+        }
     }
 }
 
@@ -338,13 +497,17 @@ mod tests {
         }
     }
 
-    /// Which neutral type each DBR variant lands on. The `Enum`/`u16` case is the one
-    /// worth pinning down - see the module docs.
+    /// Which neutral type each DBR variant lands on. An enum is the same
+    /// structure as in PVA, so that a `u16` is only ever a number.
     #[test]
     fn dbr_maps_onto_the_expected_neutral_types() {
         assert_eq!(
             Value::from(DbrValue::Enum(3)),
-            Value::Scalar(Scalar::UShort(3))
+            Value::from(
+                Structure::with_id("enum_t")
+                    .with("index", 3i32)
+                    .with("choices", Vec::<String>::new())
+            )
         );
         assert_eq!(
             Value::from(DbrValue::Char(vec![1, 2])),
@@ -390,7 +553,7 @@ mod tests {
             DbrValue::Long(vec![7])
         );
         assert_eq!(
-            DbrValue::try_from(&Value::from("hello")).unwrap(),
+            DbrValue::try_from(&Value::from(vec!["hello".to_string()])).unwrap(),
             DbrValue::String(vec!["hello".to_string()])
         );
         // Owned and borrowed forms agree
@@ -400,33 +563,177 @@ mod tests {
         );
     }
 
-    /// Types CA lacks, but which widen losslessly into a type it has.
+    /// What clients see for each type, including at the limits of those that CA does not have
     #[test]
-    fn unsigned_and_bool_widen_losslessly() {
+    fn every_type_is_sent_as_the_closest_one() {
+        let long = |v: i32| DbrValue::Long(vec![v]);
+        let double = |v: f64| DbrValue::Double(vec![v]);
+        let cases: [(Value, DbrValue); 24] = [
+            (true.into(), DbrValue::Char(vec![1])),
+            (vec![true, false].into(), DbrValue::Char(vec![1, 0])),
+            ((-1i8).into(), DbrValue::Char(vec![-1])),
+            (vec![1i8].into(), DbrValue::Char(vec![1])),
+            // The same byte as 200
+            (200u8.into(), DbrValue::Char(vec![-56])),
+            (vec![0u8, 255].into(), DbrValue::Char(vec![0, -1])),
+            (1i16.into(), DbrValue::Int(vec![1])),
+            (vec![1i16].into(), DbrValue::Int(vec![1])),
+            (u16::MAX.into(), long(65535)),
+            (vec![u16::MAX].into(), long(65535)),
+            (i32::MIN.into(), long(i32::MIN)),
+            (vec![1i32].into(), long(1)),
+            (u32::MAX.into(), double(4294967295.0)),
+            (vec![u32::MAX].into(), double(4294967295.0)),
+            (1i64.into(), double(1.0)),
+            (vec![i64::MIN].into(), double(i64::MIN as f64)),
+            (1u64.into(), double(1.0)),
+            (vec![u64::MAX].into(), double(u64::MAX as f64)),
+            (1.5f32.into(), DbrValue::Float(vec![1.5])),
+            (vec![f32::MAX].into(), DbrValue::Float(vec![f32::MAX])),
+            (f64::MAX.into(), double(f64::MAX)),
+            (vec![1.5].into(), double(1.5)),
+            ("s".into(), DbrValue::Char(vec![b's' as i8])),
+            (
+                vec!["s".to_string()].into(),
+                DbrValue::String(vec!["s".to_string()]),
+            ),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(DbrValue::try_from(&value).unwrap(), expected, "{value:?}");
+            assert_eq!(value.ca_basic_type().unwrap(), expected.get_type());
+        }
+    }
+
+    /// Converting by way of the native type would lose the sign, digits, or that it is text
+    #[test]
+    fn requests_convert_from_the_real_type() {
+        use DbrBasicType::{Char, Double, Int, Long, String};
+        let strings = |items: &[&str]| {
+            Ok(DbrValue::String(
+                items.iter().map(|s| s.to_string()).collect(),
+            ))
+        };
+        let to_ca = |value: Value, kind| value.to_ca(kind, 0).map_err(|_| ());
+
+        assert_eq!(to_ca((-1i8).into(), Long), Ok(DbrValue::Long(vec![-1])));
+        assert_eq!(to_ca(255u8.into(), Long), Ok(DbrValue::Long(vec![255])));
         assert_eq!(
-            DbrValue::try_from(&Value::from(200u8)).unwrap(),
-            DbrValue::Int(vec![200])
+            to_ca(vec![65u8, 200].into(), String),
+            strings(&["65", "200"])
         );
+        assert_eq!(to_ca(true.into(), String), strings(&["1"]));
+        assert_eq!(to_ca("A".into(), String), strings(&["A"]));
+        // More digits than an f64 has
         assert_eq!(
-            DbrValue::try_from(&Value::from(vec![0u8, 255])).unwrap(),
-            DbrValue::Int(vec![0, 255])
+            to_ca(9007199254740993i64.into(), String),
+            strings(&["9007199254740993"])
         );
-        assert_eq!(
-            DbrValue::try_from(&Value::from(vec![u16::MAX])).unwrap(),
-            DbrValue::Long(vec![65535])
-        );
-        assert_eq!(
-            DbrValue::try_from(&Value::from(i32::MAX as u32)).unwrap(),
-            DbrValue::Long(vec![i32::MAX])
-        );
-        assert_eq!(
-            DbrValue::try_from(&Value::from(true)).unwrap(),
-            DbrValue::Char(vec![1])
-        );
-        assert_eq!(
-            DbrValue::try_from(&Value::from(vec![true, false])).unwrap(),
-            DbrValue::Char(vec![1, 0])
-        );
+        // These only fail if they do not fit
+        assert_eq!(to_ca(7u64.into(), Int), Ok(DbrValue::Int(vec![7])));
+        assert_eq!(to_ca(70000u64.into(), Int), Err(()));
+        assert_eq!(to_ca(200i32.into(), Char), Ok(DbrValue::Char(vec![-56])));
+        assert_eq!(to_ca(256i32.into(), Char), Err(()));
+
+        // Text only has padding as bytes
+        let padded = Value::from("A").to_ca(Char, 3).unwrap();
+        assert_eq!(padded, DbrValue::Char(vec![65, 0, 0]));
+        let padded = Value::from("A").to_ca(String, 3).unwrap();
+        assert_eq!(Ok(padded), strings(&["A"]));
+        assert!(to_ca(Structure::new().into(), Double).is_err());
+    }
+
+    /// Whatever a client writes, the value keeps its type
+    #[test]
+    fn writes_convert_to_the_type_of_the_value() {
+        let text = |s: &str| DbrValue::String(vec![s.to_string()]);
+        let two = || DbrValue::String(vec!["1".to_string(), "2".to_string()]);
+        let latin1 = || DbrValue::Char(vec![0xB0u8 as i8]);
+        let accepted: [(Value, DbrValue, Value); 21] = [
+            (0u32.into(), 4294967295.0.into(), u32::MAX.into()),
+            (0u32.into(), text("4294967295"), u32::MAX.into()),
+            (
+                0i64.into(),
+                text("9007199254740993"),
+                9007199254740993i64.into(),
+            ),
+            (0u64.into(), text("18446744073709551615"), u64::MAX.into()),
+            (0u16.into(), DbrValue::Long(vec![65535]), u16::MAX.into()),
+            // Char is unsigned, unless the value is a signed byte itself
+            (0u8.into(), DbrValue::Char(vec![-1]), 255u8.into()),
+            (0i8.into(), DbrValue::Char(vec![-1]), (-1i8).into()),
+            (0i32.into(), DbrValue::Char(vec![-1]), 255i32.into()),
+            (0i32.into(), DbrValue::Enum(3), 3i32.into()),
+            (false.into(), DbrValue::Long(vec![300]), true.into()),
+            (true.into(), text("0"), false.into()),
+            ("".into(), text("65"), "65".into()),
+            ("".into(), 65i32.into(), "65".into()),
+            ("".into(), DbrValue::Char(vec![65, 0, 66]), "A".into()),
+            ("".into(), DbrValue::Char(vec![]), "".into()),
+            (
+                vec![0u8].into(),
+                DbrValue::Char(vec![65, -1]),
+                vec![65u8, 255].into(),
+            ),
+            (vec![0u8].into(), two(), vec![1u8, 2].into()),
+            (vec![0i32].into(), 7i16.into(), vec![7i32].into()),
+            (
+                vec!["".to_string()].into(),
+                "°C".into(),
+                vec!["°C".to_string()].into(),
+            ),
+            (
+                vec!["".to_string()].into(),
+                2.5.into(),
+                vec!["2.5".to_string()].into(),
+            ),
+            (
+                DbrValue::Enum(0).into(),
+                DbrValue::Enum(2),
+                DbrValue::Enum(2).into(),
+            ),
+        ];
+        for (old, written, expected) in accepted {
+            let new = old.replacement_from_ca(&written);
+            assert_eq!(new.ok(), Some(expected), "{written:?} to {old:?}");
+        }
+
+        let refused: [(Value, DbrValue); 15] = [
+            (0u8.into(), 256i32.into()),
+            (0u8.into(), (-1i32).into()),
+            (0i8.into(), 200i32.into()),
+            (0u32.into(), (-1i32).into()),
+            (0i32.into(), text("hello")),
+            (0i32.into(), text("")),
+            (false.into(), text("hello")),
+            // Only one of these fits, so do not pick one
+            (0i32.into(), DbrValue::Long(vec![1, 2])),
+            (0i32.into(), DbrValue::Long(vec![])),
+            ("".into(), two()),
+            ("".into(), DbrValue::Long(vec![65, 66])),
+            ("".into(), latin1()),
+            (vec!["".to_string()].into(), latin1()),
+            // The choices are not known here
+            ("".into(), DbrValue::Enum(1)),
+            (Structure::new().into(), 1i32.into()),
+        ];
+        for (old, written) in refused {
+            let new = old.replacement_from_ca(&written);
+            assert!(new.is_err(), "{written:?} to {old:?}: {new:?}");
+        }
+    }
+
+    /// The choices are part of the value, so writing an index must not lose them
+    #[test]
+    fn writing_an_enum_keeps_its_choices() {
+        let enumeration = |index: i32| {
+            let choices = vec!["Off".to_string(), "On".to_string()];
+            let value = Structure::with_id("enum_t").with("index", index);
+            Value::from(value.with("choices", choices))
+        };
+        let new = enumeration(0).replacement_from_ca(&DbrValue::Enum(1));
+        assert_eq!(new.unwrap(), enumeration(1));
+        // CA has no way to send this index
+        assert!(DbrValue::try_from(&enumeration(-1)).is_err());
     }
 
     // One negative test per rejection reason.
@@ -461,27 +768,6 @@ mod tests {
         assert_eq!(
             DbrValue::try_from(&Value::VariantUnion(Some(Box::new(Value::from(1i32))))),
             Err(DbrConversionError::Unrepresentable("variant union"))
-        );
-    }
-
-    #[test]
-    fn sixty_four_bit_integers_are_rejected() {
-        // Even when the value itself would fit - the type is what CA cannot express
-        assert_eq!(
-            DbrValue::try_from(&Value::from(1i64)),
-            Err(DbrConversionError::IntegerTooWide(ScalarType::Long))
-        );
-        assert_eq!(
-            DbrValue::try_from(&Value::from(vec![1i64])),
-            Err(DbrConversionError::IntegerTooWide(ScalarType::Long))
-        );
-        assert_eq!(
-            DbrValue::try_from(&Value::from(1u64)),
-            Err(DbrConversionError::IntegerTooWide(ScalarType::ULong))
-        );
-        assert_eq!(
-            DbrValue::try_from(&Value::from(vec![1u64])),
-            Err(DbrConversionError::IntegerTooWide(ScalarType::ULong))
         );
     }
 
@@ -561,7 +847,9 @@ mod tests {
         );
         assert!(status.timestamp.is_none());
 
-        let Snapshot { value, meta: time } = Dbr::Time {
+        let Snapshot {
+            value, meta: time, ..
+        } = Dbr::Time {
             status: Status::default(),
             timestamp: UNIX_EPOCH + Duration::from_secs(631_152_000),
             value: DbrValue::Long(vec![1]),
@@ -674,50 +962,8 @@ mod tests {
         assert_eq!((control.limit_low, control.limit_high), (0.0, 255.0));
     }
 
-    /// `ca_basic_type` is a shortcut for "the type `try_from` would produce", so the two
-    /// must never disagree.
     #[test]
-    fn ca_basic_type_agrees_with_conversion() {
-        let values = [
-            Value::from(true),
-            Value::from(vec![true]),
-            Value::from(1i8),
-            Value::from(vec![1i8]),
-            Value::from(1u8),
-            Value::from(vec![1u8]),
-            Value::from(1i16),
-            Value::from(vec![1i16]),
-            // The one asymmetric case
-            Value::from(1u16),
-            Value::from(vec![1u16]),
-            Value::from(1i32),
-            Value::from(vec![1i32]),
-            Value::from(1u32),
-            Value::from(vec![1u32]),
-            Value::from(1.0f32),
-            Value::from(vec![1.0f32]),
-            Value::from(1.0f64),
-            Value::from(vec![1.0f64]),
-            Value::from("s"),
-            Value::from(vec!["s".to_string()]),
-        ];
-        for value in &values {
-            assert_eq!(
-                value.ca_basic_type().unwrap(),
-                DbrValue::try_from(value).unwrap().get_type(),
-                "disagreement for {value:?}"
-            );
-        }
-        assert_eq!(
-            Value::from(1u16).ca_basic_type().unwrap(),
-            DbrBasicType::Enum
-        );
-        assert_eq!(
-            Value::from(vec![1u16]).ca_basic_type().unwrap(),
-            DbrBasicType::Long
-        );
-
-        // ... and it rejects for the same reasons, without needing the data
+    fn ca_basic_type_rejects_what_cannot_convert() {
         assert_eq!(
             Value::from(Structure::new()).ca_basic_type().unwrap_err(),
             DbrConversionError::Unrepresentable("structure")
@@ -732,21 +978,6 @@ mod tests {
             Value::VariantUnion(None).ca_basic_type().unwrap_err(),
             DbrConversionError::Unrepresentable("variant union")
         );
-        assert_eq!(
-            Value::from(1i64).ca_basic_type().unwrap_err(),
-            DbrConversionError::IntegerTooWide(ScalarType::Long)
-        );
-        assert_eq!(
-            Value::from(vec![1u64]).ca_basic_type().unwrap_err(),
-            DbrConversionError::IntegerTooWide(ScalarType::ULong)
-        );
-
-        // The type is known even where a particular value would not convert
-        assert_eq!(
-            Value::from(u32::MAX).ca_basic_type().unwrap(),
-            DbrBasicType::Long
-        );
-        assert!(DbrValue::try_from(&Value::from(u32::MAX)).is_err());
     }
 
     /// Metadata the category needs but which is absent gets the same defaults
@@ -766,8 +997,12 @@ mod tests {
 
         // A value the neutral model can hold but CA cannot still fails, per variant
         assert_eq!(
-            Dbr::from_snapshot(DbrCategory::Time, &Snapshot::new(1i64, Meta::new())).unwrap_err(),
-            DbrConversionError::IntegerTooWide(ScalarType::Long)
+            Dbr::from_snapshot(
+                DbrCategory::Time,
+                &Snapshot::new(Structure::new(), Meta::new())
+            )
+            .unwrap_err(),
+            DbrConversionError::Unrepresentable("structure")
         );
     }
 
@@ -827,26 +1062,6 @@ mod tests {
         assert_eq!(
             projected.convert_to(wire_type).unwrap().to_bytes(None),
             direct.convert_to(wire_type).unwrap().to_bytes(None)
-        );
-    }
-
-    #[test]
-    fn unsigned_values_outside_the_signed_range_are_rejected() {
-        let too_big = i32::MAX as u32 + 1;
-        assert_eq!(
-            DbrValue::try_from(&Value::from(too_big)),
-            Err(DbrConversionError::OutOfRange {
-                source_type: ScalarType::UInt,
-                value: too_big.into(),
-            })
-        );
-        // ... including one bad element in an otherwise convertible array
-        assert_eq!(
-            DbrValue::try_from(&Value::from(vec![1u32, u32::MAX])),
-            Err(DbrConversionError::OutOfRange {
-                source_type: ScalarType::UInt,
-                value: u32::MAX.into(),
-            })
         );
     }
 }

@@ -28,6 +28,12 @@ pub struct Snapshot {
     pub value: Value,
     /// The alarm, timestamp, units and limits, as far as they are known
     pub meta: Meta,
+    /// Pad text to at least this many bytes when sending it over CA
+    ///
+    /// CA clients can take the length when they connect as the most that there will ever be, but
+    /// text itself has nowhere to put the padding.
+    #[cfg(feature = "ca")]
+    pub(crate) ca_text_length: usize,
 }
 
 impl Snapshot {
@@ -36,6 +42,8 @@ impl Snapshot {
         Snapshot {
             value: value.into(),
             meta,
+            #[cfg(feature = "ca")]
+            ca_text_length: 0,
         }
     }
 

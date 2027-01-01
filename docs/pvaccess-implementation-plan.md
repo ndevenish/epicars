@@ -808,11 +808,9 @@ the trait.
 ### 3.5 — Optional richer trait
 
 An opt-in trait for providers that want to expose real structures — NTTable,
-NTNDArray. **Design only if a caller needs it.** Note that the existing
-`T: TryFrom<DbrValue>, DbrValue: From<T>` bound on `Intercom<T>` is the right
-*shape* to generalise — a `From`/`TryFrom` pair — but it is backed by three macros
-and about two dozen hand-written impls over eleven types, with no derive macro and
-no struct support. Normative Types will need a derive (§3.4).
+NTNDArray. **Design only if a caller needs it.** `Intercom<T>` converts `T` to and
+from `Value`, so already allows this, but there is no derive macro for structs.
+Normative Types will need one (§3.4).
 
 ### 3.6 — Revisit the trait bounds
 

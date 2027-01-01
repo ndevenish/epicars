@@ -9,10 +9,11 @@
 //! serialization/deserialization for communication over CA.
 //!
 //! The basic types are enumerated in [`DbrBasicType`] and are represented in
-//! [`DbrValue`] - all numeric data types in CA are signed, most can represent arrays
+//! [`DbrValue`] - most can represent arrays
 //! (in this crate, not necessarily in the epics-base implementation of CA). The
 //! options, and the native type used to represent, are:
-//! - [`DbrValue::Char`] ([`Vec<i8>`])
+//! - [`DbrValue::Char`] ([`Vec<i8>`]), although CA's type is unsigned, so converting to a
+//!   larger type gives 0 to 255
 //! - [`DbrValue::Int`] ([`Vec<i16>`])
 //! - [`DbrValue::Long`] ([`Vec<i32>`])
 //! - [`DbrValue::Float`] ([`Vec<f32>`])
@@ -212,7 +213,8 @@ impl DbrValue {
     /// Convert to another type, if every item can be
     ///
     /// Numbers become the shortest text that is still the same number. `Char` is taken to be
-    /// text already, so becomes a single string, and a single string becomes its bytes.
+    /// text already, so becomes a single string, and a single string becomes its bytes. Otherwise
+    /// it is unsigned, as in CA, so -1 becomes 255.
     pub fn convert_to(&self, basic_type: DbrBasicType) -> Result<DbrValue, ErrorCondition> {
         /// Utility function so that we don't have to repeat the map iter conversion
         fn _try_convert_vec<T, U>(from: &[T]) -> Result<Vec<U>, ErrorCondition>
@@ -223,6 +225,9 @@ impl DbrValue {
             from.iter()
                 .map(|n| NumCast::from(*n).ok_or(ErrorCondition::NoConvert))
                 .collect()
+        }
+        fn unsigned(from: &[i8]) -> Vec<u8> {
+            from.iter().map(|c| *c as u8).collect()
         }
         /// Convert a single-item string to a numeric array
         fn _encode_string<T>(from: &Vec<String>) -> Result<Vec<T>, ErrorCondition>
@@ -250,7 +255,7 @@ impl DbrValue {
                 }
             },
             DbrBasicType::Int => match self {
-                DbrValue::Char(val) => DbrValue::Int(_try_convert_vec(val)?),
+                DbrValue::Char(val) => DbrValue::Int(_try_convert_vec(&unsigned(val))?),
                 DbrValue::Int(_val) => self.clone(),
                 DbrValue::Long(val) => DbrValue::Int(_try_convert_vec(val)?),
                 DbrValue::Float(val) => DbrValue::Int(_try_convert_vec(val)?),
@@ -261,7 +266,7 @@ impl DbrValue {
                 }
             },
             DbrBasicType::Long => match self {
-                DbrValue::Char(val) => DbrValue::Long(_try_convert_vec(val)?),
+                DbrValue::Char(val) => DbrValue::Long(_try_convert_vec(&unsigned(val))?),
                 DbrValue::Int(val) => DbrValue::Long(_try_convert_vec(val)?),
                 DbrValue::Long(_val) => self.clone(),
                 DbrValue::Float(val) => DbrValue::Long(_try_convert_vec(val)?),
@@ -272,7 +277,7 @@ impl DbrValue {
                 }
             },
             DbrBasicType::Float => match self {
-                DbrValue::Char(val) => DbrValue::Float(_try_convert_vec(val)?),
+                DbrValue::Char(val) => DbrValue::Float(_try_convert_vec(&unsigned(val))?),
                 DbrValue::Int(val) => DbrValue::Float(_try_convert_vec(val)?),
                 DbrValue::Long(val) => DbrValue::Float(_try_convert_vec(val)?),
                 DbrValue::Float(_val) => self.clone(),
@@ -283,7 +288,7 @@ impl DbrValue {
                 }
             },
             DbrBasicType::Double => match self {
-                DbrValue::Char(val) => DbrValue::Double(_try_convert_vec(val)?),
+                DbrValue::Char(val) => DbrValue::Double(_try_convert_vec(&unsigned(val))?),
                 DbrValue::Int(val) => DbrValue::Double(_try_convert_vec(val)?),
                 DbrValue::Long(val) => DbrValue::Double(_try_convert_vec(val)?),
                 DbrValue::Float(val) => DbrValue::Double(_try_convert_vec(val)?),
@@ -295,10 +300,9 @@ impl DbrValue {
             },
             DbrBasicType::String => match self {
                 DbrValue::String(_) => self.clone(),
-                DbrValue::Char(val) => DbrValue::String(vec![
-                    String::from_utf8(val.iter().map(|c| *c as u8).collect())
-                        .map_err(|_| ErrorCondition::NoConvert)?,
-                ]),
+                DbrValue::Char(val) => {
+                    DbrValue::String(vec![text_from_chars(val).ok_or(ErrorCondition::NoConvert)?])
+                }
                 DbrValue::Int(val) => DbrValue::String(val.iter().map(number_to_text).collect()),
                 DbrValue::Long(val) => DbrValue::String(val.iter().map(number_to_text).collect()),
                 DbrValue::Float(val) => DbrValue::String(val.iter().map(number_to_text).collect()),
@@ -478,14 +482,7 @@ impl TryFrom<DbrValue> for String {
 
     fn try_from(value: DbrValue) -> Result<Self, Self::Error> {
         match value {
-            DbrValue::Char(items) => {
-                let as_unsigned: Vec<u8> = items
-                    .into_iter()
-                    .map(|v| v as u8)
-                    .take_while(|c| *c != 0)
-                    .collect();
-                Ok(String::from_utf8(as_unsigned).map_err(|_| ErrorCondition::NoConvert)?)
-            }
+            DbrValue::Char(items) => text_from_chars(&items).ok_or(ErrorCondition::NoConvert),
             DbrValue::String(items) => items.into_iter().next().ok_or(ErrorCondition::NoConvert),
             _ => Err(ErrorCondition::NoConvert),
         }
@@ -496,14 +493,7 @@ impl TryFrom<&DbrValue> for String {
 
     fn try_from(value: &DbrValue) -> Result<Self, Self::Error> {
         match value {
-            DbrValue::Char(items) => {
-                let as_unsigned: Vec<u8> = items
-                    .iter()
-                    .map(|v| *v as u8)
-                    .take_while(|c| *c != 0)
-                    .collect();
-                Ok(String::from_utf8(as_unsigned).map_err(|_| ErrorCondition::NoConvert)?)
-            }
+            DbrValue::Char(items) => text_from_chars(items).ok_or(ErrorCondition::NoConvert),
             DbrValue::String(items) => items.first().cloned().ok_or(ErrorCondition::NoConvert),
             _ => Err(ErrorCondition::NoConvert),
         }
@@ -597,50 +587,14 @@ impl_dbrvalue_copy_conversions_between!(Long, i32);
 impl_dbrvalue_copy_conversions_between!(Float, f32);
 impl_dbrvalue_copy_conversions_between!(Double, f64);
 
-pub trait DefaultEpicsClass {
-    fn get_default_record_type() -> Option<&'static str>;
-
-    /// Whether this is text that is kept as a `Char` array, and not an array of numbers
-    ///
-    /// A CA string written to text replaces it, but one written to numbers is parsed.
-    fn is_text() -> bool {
-        false
-    }
+/// Read text from `Char` data, which ends early if there is a null. `None` if it is not UTF-8
+pub(crate) fn text_from_chars(chars: &[i8]) -> Option<String> {
+    let bytes = chars.iter().map(|c| *c as u8).take_while(|c| *c != 0);
+    String::from_utf8(bytes.collect()).ok()
 }
-
-macro_rules! impl_default_record_type {
-    ($typ:ty, $kind:literal) => {
-        impl DefaultEpicsClass for $typ {
-            fn get_default_record_type() -> Option<&'static str> {
-                Some($kind)
-            }
-        }
-    };
-}
-impl_default_record_type!(bool, "bo");
-impl_default_record_type!(i8, "longout");
-impl_default_record_type!(i16, "longout");
-impl_default_record_type!(i32, "longout");
-impl_default_record_type!(f32, "ao");
-impl_default_record_type!(f64, "ao");
-impl DefaultEpicsClass for String {
-    fn get_default_record_type() -> Option<&'static str> {
-        Some("waveform")
-    }
-    fn is_text() -> bool {
-        true
-    }
-}
-
-impl_default_record_type!(Vec<i8>, "waveform");
-impl_default_record_type!(Vec<i16>, "waveform");
-impl_default_record_type!(Vec<i32>, "waveform");
-impl_default_record_type!(Vec<f32>, "aao");
-impl_default_record_type!(Vec<f64>, "aao");
-impl_default_record_type!(Vec<String>, "waveform");
 
 /// Write a number so that it fits in a CA string, where a shortened one would be wrong
-fn number_to_text<T: std::fmt::Display + LowerExp>(number: &T) -> String {
+pub(crate) fn number_to_text<T: std::fmt::Display + LowerExp>(number: &T) -> String {
     let text = number.to_string();
     if text.len() < MAX_STRING_SIZE {
         text
@@ -1653,6 +1607,17 @@ mod tests {
             let sent = string_from_fixed_length_bytes(&bytes);
             assert_eq!(sent.parse::<f64>().unwrap(), value, "{sent}");
         }
+    }
+
+    /// CA's `Char` is unsigned, so only a type with the same bytes can see it as negative
+    #[test]
+    fn char_is_unsigned_in_larger_types() {
+        let value = DbrValue::Char(vec![200u8 as i8]);
+        assert_eq!(i16::try_from(&value).unwrap(), 200);
+        assert_eq!(i32::try_from(&value).unwrap(), 200);
+        assert_eq!(f32::try_from(&value).unwrap(), 200.0);
+        assert_eq!(Vec::<f64>::try_from(&value).unwrap(), [200.0]);
+        assert_eq!(i8::try_from(&value).unwrap(), -56);
     }
 
     #[test]

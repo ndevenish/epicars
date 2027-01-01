@@ -46,8 +46,8 @@ pub use snapshot::Snapshot;
 
 /// The twelve primitive types a [`Scalar`] or [`ScalarArray`] can hold.
 ///
-/// This is the pvData set. CA covers only `Byte`, `Short`, `Int`, `Float`, `Double`,
-/// `String`, plus `UShort` as its enum index.
+/// This is the pvData set. CA covers only `Byte`, `Short`, `Int`, `Float`, `Double` and
+/// `String`. See [`ca`] for how the others are sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarType {
     Bool,
@@ -139,6 +139,43 @@ pub enum Scalar {
     Double(f64),
     String(String),
 }
+
+/// Convert between a single value and an array of the same type
+macro_rules! impl_scalar_and_array {
+    ($($variant:ident),*) => {
+        #[cfg(feature = "ca")]
+        impl Scalar {
+            /// An array with only this in it
+            pub(crate) fn to_array(&self) -> ScalarArray {
+                match self {
+                    $(Scalar::$variant(v) => ScalarArray::$variant(vec![v.clone()]),)*
+                }
+            }
+        }
+        #[cfg(feature = "ca")]
+        impl ScalarArray {
+            /// The only item, or `None` if there are more or fewer
+            pub(crate) fn into_single(self) -> Option<Scalar> {
+                match self {
+                    $(ScalarArray::$variant(mut v) if v.len() == 1 => v.pop().map(Scalar::$variant),)*
+                    _ => None,
+                }
+            }
+
+            /// Add zeros, or whatever else is the default, until there are at least this many items
+            pub(crate) fn pad(&mut self, length: usize) {
+                match self {
+                    $(ScalarArray::$variant(v) => if v.len() < length {
+                        v.resize(length, Default::default())
+                    },)*
+                }
+            }
+        }
+    };
+}
+impl_scalar_and_array!(
+    Bool, Byte, UByte, Short, UShort, Int, UInt, Long, ULong, Float, Double, String
+);
 
 impl Scalar {
     pub fn scalar_type(&self) -> ScalarType {
